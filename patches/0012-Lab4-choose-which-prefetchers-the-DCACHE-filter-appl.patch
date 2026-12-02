@@ -1,7 +1,7 @@
-From b1ef6f1cc85d6e5c367f53aaa2a0592520e017f5 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Sun, 29 Nov 2026 07:31:16 +0000
-Subject: [PATCH 12/16] Lab4: choose which prefetchers the DCACHE filter
+From 8f29da4df292a040a49f1e09f6c884bbc7690ba0 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:51 -0800
+Subject: [PATCH 12/17] Lab4: choose which prefetchers the DCACHE filter
  applies to
 
 --pref_ppf_types takes a comma-separated list of prefetcher names (e.g.

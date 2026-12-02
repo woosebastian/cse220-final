@@ -1,7 +1,7 @@
-From 2c567025408a0899d72bc5f9e81d028ecb16105f Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Sun, 29 Nov 2026 19:07:19 +0000
-Subject: [PATCH 14/16] Lab4: MPKI-based pressure gate for the DCACHE prefetch
+From f9007160e9074a244df44cca7269dc5ba397e5fb Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:59 -0800
+Subject: [PATCH 14/17] Lab4: MPKI-based pressure gate for the DCACHE prefetch
  filter
 
 --pref_ppf_gate_mpki N enforces the filter only while DCACHE demand misses

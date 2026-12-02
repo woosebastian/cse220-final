@@ -1,7 +1,7 @@
-From 852f6443687fb24ae1a5e1787a71e473de82b06c Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Mon, 30 Nov 2026 02:14:11 +0000
-Subject: [PATCH 16/16] Lab4: Bingo-style per-address patterns for the spatial
+From a142553bcaa128200ad900eec5be33bad5ec955f Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:22:06 -0800
+Subject: [PATCH 16/17] Lab4: Bingo-style per-address patterns for the spatial
  prefetcher (off by default)
 
 --pref_sms_long_sets N adds a second pattern table indexed and tagged by the

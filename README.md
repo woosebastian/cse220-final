@@ -29,27 +29,50 @@ See [`results/progression.md`](results/progression.md) for how each step contrib
 
 | Path | Contents |
 |---|---|
-| `patches/0001-…0016-*.patch` | The 16 changes to Scarab, in order, against commit `63fc7eb` |
-| `patches/combined.diff` | The same changes as a single diff |
-| `configs/final_configs.json` | scarab-infra configurations: baseline, final design (`bg_l2048`), backup (`a128_nofilt_dc12800`) |
-| `results/` | Final tables (CSV) and the design progression |
+| `patches/0001-…0016-*.patch` | The 16 changes to Scarab's prefetchers, in order, against Scarab commit `63fc7eb` |
+| `patches/0017-*.patch` | Adds `lab4exp.json` to the Scarab repository |
+| `patches/combined.diff` | All 17 patches as a single diff |
+| `lab4exp.json` | scarab-infra experiment that reproduces the results: baseline, final design (`bg_l2048`), and backup (`a128_nofilt_dc12800`). Same file that patch 0017 adds |
+| `results/` | Final DCACHE and MLC tables (CSV) and the design progression |
 
 Every feature in the patches is **off by default**: with no extra settings, the patched Scarab behaves like stock Scarab.
+The same commits are also available as a branch: [`woosebastian/scarab`, branch `lab4_pref`](https://github.com/woosebastian/scarab/tree/lab4_pref).
 
 ## Reproducing
 
+`lab4exp.json` names each configuration's Scarab binary by commit hash:
+
+| Config | Binary | Code |
+|---|---|---|
+| `baseline` | `scarab_63fc7eb` | Unmodified Scarab |
+| `bg_l2048` | `scarab_a142553` | Final design (patches 0001–0016) |
+| `a128_nofilt_dc12800` | `scarab_bbfdd16` | Backup without the filter (patches 0001–0015; the filter is turned off by its settings) |
+
+**Option A: use the branch.** The hashes above exist there, so `lab4exp.json` works as is:
+
 ```bash
-git clone https://github.com/litz-lab/scarab.git
-cd scarab
-git checkout -b lab4_pref 63fc7eb
-git am /path/to/this/repo/patches/00*.patch
-git rev-parse --short HEAD        # this hash names your binary: scarab_<hash>
+git clone -b lab4_pref https://github.com/woosebastian/scarab.git ~/scarab
+cp ~/scarab/lab4exp.json ~/scarab-infra/json/
+cd ~/scarab-infra && ./sci --sim lab4exp
 ```
 
-Then, in [scarab-infra](https://github.com/litz-lab/scarab-infra), add the entries from
-`configs/final_configs.json` to your experiment descriptor's `configurations` (architecture
-`golden_cove`), replace `<your_hash>` with the hash above, and run `./sci --sim <descriptor>`,
-which builds the binary automatically.
+**Option B: apply the patches.** Applying them creates commits with different hashes, so point
+`lab4exp.json` at your own commits afterwards:
+
+```bash
+git clone https://github.com/litz-lab/scarab.git ~/scarab
+cd ~/scarab
+git checkout -b lab4_pref 63fc7eb
+git am /path/to/this/repo/patches/00*.patch
+FINAL=$(git rev-parse --short HEAD~1)
+BACKUP=$(git log --format=%h -1 --grep="spatial footprint prefetcher (SMS-style)")
+sed -i "s/scarab_a142553/scarab_$FINAL/; s/scarab_bbfdd16/scarab_$BACKUP/" lab4exp.json
+cp lab4exp.json ~/scarab-infra/json/
+cd ~/scarab-infra && ./sci --sim lab4exp
+```
+
+scarab-infra builds each binary automatically from the commit it names. The paths in `lab4exp.json`
+use `/home/$USER/...`, matching scarab-infra's defaults; adjust them if your setup differs.
 
 The tables in `results/` were computed from Scarab's statistics for each simpoint, combined using
 the simpoint weights in scarab-infra's `workloads_top_simp.json`:
@@ -89,7 +112,7 @@ Markov replacement order kept by position within each set. Counting explicit LRU
 
 - All prefetchers train at the DCACHE or MLC and prefetch into the DCACHE or MLC; golden_cove's LLC prefetcher keeps its default behavior.
 - All prefetches are queued through Scarab's prefetch framework, which issues them with `new_mem_req`. Every table is bounded and learns online from past accesses only.
-- **Disclosure:** the perceptron filter (`pref_ppf.c`) is implemented inside the prefetch framework (`pref_common.c`) rather than as a standalone prefetcher. It affects only DCACHE-bound prefetches and changes no cache, memory, or core code. A configuration without it (`a128_nofilt_dc12800`) reaches **+10.80%**.
+- **Disclosure:** the perceptron filter (`pref_ppf.c`) is implemented inside the prefetch framework (`pref_common.c`) rather than as a standalone prefetcher. It affects only DCACHE-bound prefetches and changes no cache, memory, or core code. A configuration without it (`a128_nofilt_dc12800`, included in `lab4exp.json`) reaches **+10.80%**.
 
 ## What didn't work
 

@@ -1,7 +1,7 @@
-From 6ea689fa951864a21bf7905992554eb7c13a15c6 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Mon, 23 Nov 2026 15:41:24 +0000
-Subject: [PATCH 08/16] Lab4: Markov hashed set index and counter saturation
+From a8ed85e150deb2e0cf05d09dc20ea64fdf4406b5 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:31 -0800
+Subject: [PATCH 08/17] Lab4: Markov hashed set index and counter saturation
  (defaults unchanged)
 
 - hash_index: choose the table set from a mixed hash of the line address

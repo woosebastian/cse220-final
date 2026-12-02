@@ -1,7 +1,7 @@
-From e8331892b8179cb2bf74a7b45cd201aa6d6c5b66 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Mon, 16 Nov 2026 17:50:45 +0000
-Subject: [PATCH 01/16] Lab4: stridepc fixes and extensions (all off by
+From 65d8f9d266778d859eadef1a6bfcc34f8bea9319 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:05 -0800
+Subject: [PATCH 01/17] Lab4: stridepc fixes and extensions (all off by
  default)
 
 - fix_neg_stride: signed start-distance math so negative strides prefetch

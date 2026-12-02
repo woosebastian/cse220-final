@@ -1,7 +1,7 @@
-From 6b9a779de849cf02497e83a6d73a38c46297f677 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Sun, 29 Nov 2026 08:35:51 +0000
-Subject: [PATCH 13/16] Lab4: pressure gate for the DCACHE prefetch filter (off
+From 0d16de7c3c4892efb741add604d70faf32fe5526 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:53 -0800
+Subject: [PATCH 13/17] Lab4: pressure gate for the DCACHE prefetch filter (off
  by default)
 
 With --pref_ppf_gate_permille N, the filter is enforced only while the DCACHE

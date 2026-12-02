@@ -1,7 +1,7 @@
-From 7205526fccd83a951c28c73e5e6852e1cf27fbfe Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Tue, 17 Nov 2026 04:15:05 +0000
-Subject: [PATCH 03/16] Lab4: stridepc per-entry accuracy throttle (off by
+From 13592250f31437f8b024a3252adc02ccb76f37b1 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:11 -0800
+Subject: [PATCH 03/17] Lab4: stridepc per-entry accuracy throttle (off by
  default)
 
 Each entry counts its issued prefetches and the demand hits on lines it

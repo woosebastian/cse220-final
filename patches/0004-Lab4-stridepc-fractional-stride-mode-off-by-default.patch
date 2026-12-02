@@ -1,7 +1,7 @@
-From 9048fcbf083ccdcc4d71543d408bedb5284a847a Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Tue, 17 Nov 2026 23:57:52 +0000
-Subject: [PATCH 04/16] Lab4: stridepc fractional-stride mode (off by default)
+From 168698660f3f9fc1905c1113111955bee90cb4e9 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:16 -0800
+Subject: [PATCH 04/17] Lab4: stridepc fractional-stride mode (off by default)
 
 Strides that are not a whole number of cache lines (e.g. -216B) appear as line
 steps alternating between two neighbors (-3/-4), which made the entry retrain

@@ -1,7 +1,7 @@
-From 8ce20462f27ac3b4b9d12f57d2f8ab3a02242e53 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Wed, 18 Nov 2026 02:28:21 +0000
-Subject: [PATCH 05/16] Lab4: per-level Markov table sizes (defaults unchanged)
+From 3ca7d1ac611d9b78b97c280d6e756919cbf2a7bd Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:18 -0800
+Subject: [PATCH 05/17] Lab4: per-level Markov table sizes (defaults unchanged)
 
 The Markov prefetcher sized every instance from pref_markov_num_entries and
 pref_markov_num_next_states. The instance trained at the MLC can now use

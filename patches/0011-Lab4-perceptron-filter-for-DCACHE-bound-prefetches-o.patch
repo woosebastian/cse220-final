@@ -1,7 +1,7 @@
-From 325e673a9cacd23ab380c355b257851688d2324a Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Sun, 29 Nov 2026 06:24:46 +0000
-Subject: [PATCH 11/16] Lab4: perceptron filter for DCACHE-bound prefetches
+From 128e3d1f8484104e9e98af9c643465339f0536b7 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:44 -0800
+Subject: [PATCH 11/17] Lab4: perceptron filter for DCACHE-bound prefetches
  (off by default)
 
 pref_ppf.c scores every prefetch headed to the DCACHE (from any prefetcher)

@@ -1,7 +1,7 @@
-From dfb21802495ff67be72ecea75fdef00abdb7c578 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Thu, 19 Nov 2026 18:13:45 +0000
-Subject: [PATCH 06/16] Lab4: Markov training fixes and chaining (all off by
+From ce7cda2e3357e2e50d7d391788f6213c38365212 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:23 -0800
+Subject: [PATCH 06/17] Lab4: Markov training fixes and chaining (all off by
  default)
 
 - dl0_pref_hits_only: the DCACHE instance no longer updates its table on every

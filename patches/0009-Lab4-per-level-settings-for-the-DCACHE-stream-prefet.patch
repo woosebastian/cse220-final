@@ -1,7 +1,7 @@
-From 74eebed2fc3ddbd453d7af9c16191ed7134e9145 Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Mon, 23 Nov 2026 16:49:28 +0000
-Subject: [PATCH 09/16] Lab4: per-level settings for the DCACHE stream
+From 4dc9a10ca0f0e8838ccc1d6db2741772c74e407b Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:37 -0800
+Subject: [PATCH 09/17] Lab4: per-level settings for the DCACHE stream
  prefetcher (defaults unchanged)
 
 The DCACHE-trained stream instance can override the global stream settings

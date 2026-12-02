@@ -1,7 +1,7 @@
-From d1a407637ecdd58a5e8071e5c7f0a494a50160ed Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Sat, 28 Nov 2026 23:25:07 +0000
-Subject: [PATCH 10/16] Lab4: compact Markov entries (defaults unchanged)
+From a71039f325768d8912a3ed1dda362b955ba99f1c Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:21:39 -0800
+Subject: [PATCH 10/17] Lab4: compact Markov entries (defaults unchanged)
 
 - tag_bits: store only a short hash of the source line as the tag (taken from
   the top of the address mix, independent of the set-index bits)

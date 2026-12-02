@@ -1,7 +1,7 @@
-From 33df54b46c4fc437c2d8c7ba69ebea4a4f9bc3ea Mon Sep 17 00:00:00 2001
-From: lab4 <lab4@example.com>
-Date: Sun, 29 Nov 2026 21:59:48 +0000
-Subject: [PATCH 15/16] Lab4: spatial footprint prefetcher (SMS-style), trained
+From bbfdd165918e83e6676c837c0a1da18673e5e5e1 Mon Sep 17 00:00:00 2001
+From: Sebastian Woo <woosebastian@gmail.com>
+Date: Wed, 2 Dec 2026 00:22:00 -0800
+Subject: [PATCH 15/17] Lab4: spatial footprint prefetcher (SMS-style), trained
  at the DCACHE
 
 New prefetcher type "sms" (TYPE_SMS). Memory is split into regions (2KB by
