@@ -1,0 +1,350 @@
+From 33df54b46c4fc437c2d8c7ba69ebea4a4f9bc3ea Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Sun, 29 Nov 2026 21:59:48 +0000
+Subject: [PATCH 15/16] Lab4: spatial footprint prefetcher (SMS-style), trained
+ at the DCACHE
+
+New prefetcher type "sms" (TYPE_SMS). Memory is split into regions (2KB by
+default); the first access to an untracked region is its trigger, and every line
+touched while the region is tracked forms its footprint. When the region is
+pushed out of the active table, the footprint is stored in a pattern table
+indexed by (trigger load PC, trigger offset). A later trigger with the same key
+prefetches the stored footprint, nearest lines first. Patterns are used only
+after they repeat (pref_sms_confirm), so one-off coincidences don't fire.
+---
+ src/param_files.def               |   1 +
+ src/prefetcher/pref_common.c      |   1 +
+ src/prefetcher/pref_sms.c         | 193 ++++++++++++++++++++++++++++++
+ src/prefetcher/pref_sms.h         |  21 ++++
+ src/prefetcher/pref_sms.param.def |  34 ++++++
+ src/prefetcher/pref_sms.param.h   |  10 ++
+ src/prefetcher/pref_table.def     |   6 +
+ 7 files changed, 266 insertions(+)
+ create mode 100644 src/prefetcher/pref_sms.c
+ create mode 100644 src/prefetcher/pref_sms.h
+ create mode 100644 src/prefetcher/pref_sms.param.def
+ create mode 100644 src/prefetcher/pref_sms.param.h
+
+diff --git a/src/param_files.def b/src/param_files.def
+index 7f2533b..8d47764 100644
+--- a/src/param_files.def
++++ b/src/param_files.def
+@@ -45,3 +45,4 @@
+ #include "prefetcher/pref_phase.param.def"
+ #include "prefetcher/pref_2dc.param.def"
+ #include "prefetcher/pref_markov.param.def"
++#include "prefetcher/pref_sms.param.def"
+diff --git a/src/prefetcher/pref_common.c b/src/prefetcher/pref_common.c
+index fbe3255..86a7dc1 100644
+--- a/src/prefetcher/pref_common.c
++++ b/src/prefetcher/pref_common.c
+@@ -59,6 +59,7 @@
+ #include "prefetcher/pref_ghb.h"
+ #include "prefetcher/pref_markov.h"
+ #include "prefetcher/pref_phase.h"
++#include "prefetcher/pref_sms.h"
+ 
+ #include "cmp_model.h"
+ #include "dcache_stage.h"
+diff --git a/src/prefetcher/pref_sms.c b/src/prefetcher/pref_sms.c
+new file mode 100644
+index 0000000..91a7a43
+--- /dev/null
++++ b/src/prefetcher/pref_sms.c
+@@ -0,0 +1,193 @@
++/* Lab4: spatial footprint prefetcher. See pref_sms.h. */
++
++#include "prefetcher/pref_sms.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "globals/assert.h"
++#include "globals/global_defs.h"
++#include "globals/global_types.h"
++#include "globals/global_vars.h"
++#include "globals/utils.h"
++
++#include "memory/memory.param.h"
++#include "prefetcher/pref_common.h"
++#include "prefetcher/pref_sms.param.h"
++
++typedef struct {
++  Flag valid;
++  Addr region;     /* region number (line index >> log2(region lines)) */
++  uns pht_index;   /* where the footprint will be stored */
++  uns pht_tag;
++  uns trig_off;    /* trigger's offset within the region */
++  uns64 footprint; /* lines touched in the region so far */
++  Counter lru;
++} Sms_Agt_Entry;
++
++typedef struct {
++  Flag valid;
++  Flag confirmed; /* footprint seen in two overlapping generations */
++  uns tag;
++  uns64 footprint;
++  Counter lru;
++} Sms_Pht_Entry;
++
++static struct {
++  Flag on;
++  HWP* hwp;
++  HWP_Type dest;
++  uns shift; /* log2(region lines) */
++  Sms_Agt_Entry* agt;
++  Sms_Pht_Entry* pht;
++  Counter clock;
++} sms;
++
++static inline uns64 sms_mix(uns64 x) {
++  x ^= x >> 33;
++  x *= 0xff51afd7ed558ccdULL;
++  x ^= x >> 33;
++  x *= 0xc4ceb9fe1a85ec53ULL;
++  x ^= x >> 33;
++  return x;
++}
++
++void pref_sms_init(HWP* hwp) {
++  if (!pref_hwp_enabled(hwp) || !pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_DCACHE))
++    return;  // DCACHE-trained only
++  uns r = PREF_SMS_REGION_LINES;
++  ASSERTM(0, r >= 2 && r <= 64 && (r & (r - 1)) == 0, "pref_sms_region_lines must be a power of two in [2, 64]\n");
++  hwp->hwp_info->enabled = TRUE;
++  sms.on = TRUE;
++  sms.hwp = hwp;
++  sms.dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_DCACHE);
++  sms.shift = 0;
++  while ((1u << sms.shift) < r)
++    sms.shift++;
++  sms.agt = (Sms_Agt_Entry*)calloc(PREF_SMS_AGT_N, sizeof(Sms_Agt_Entry));
++  sms.pht = (Sms_Pht_Entry*)calloc(PREF_SMS_PHT_SETS * PREF_SMS_PHT_WAYS, sizeof(Sms_Pht_Entry));
++  sms.clock = 0;
++}
++
++static inline uns sms_popcount(uns64 x) {
++  uns n = 0;
++  while (x) {
++    x &= x - 1;
++    n++;
++  }
++  return n;
++}
++
++static Sms_Pht_Entry* sms_pht_lookup(uns index, uns tag) {
++  Sms_Pht_Entry* set = &sms.pht[index * PREF_SMS_PHT_WAYS];
++  for (uns w = 0; w < PREF_SMS_PHT_WAYS; w++)
++    if (set[w].valid && set[w].tag == tag)
++      return &set[w];
++  return NULL;
++}
++
++static void sms_pht_store(uns index, uns tag, uns64 footprint, uns64 trigger_bit) {
++  Sms_Pht_Entry* e = sms_pht_lookup(index, tag);
++  if (e && PREF_SMS_CONFIRM) {
++    // Keep only the lines this key touched in both generations; usable once confirmed.
++    uns64 common = e->footprint & footprint;
++    if (sms_popcount(common | trigger_bit) >= PREF_SMS_MIN_LINES) {
++      e->footprint = PREF_SMS_KEEP_LATEST ? footprint : (common | trigger_bit);
++      e->confirmed = TRUE;
++    } else {
++      e->footprint = footprint;
++      e->confirmed = FALSE;
++    }
++    e->lru = ++sms.clock;
++    return;
++  }
++  if (!e) {  // replace an invalid way, else the least recently used
++    Sms_Pht_Entry* set = &sms.pht[index * PREF_SMS_PHT_WAYS];
++    e = &set[0];
++    for (uns w = 0; w < PREF_SMS_PHT_WAYS; w++) {
++      if (!set[w].valid) {
++        e = &set[w];
++        break;
++      }
++      if (set[w].lru < e->lru)
++        e = &set[w];
++    }
++  }
++  e->valid = TRUE;
++  e->confirmed = !PREF_SMS_CONFIRM;  // with confirmation, a new pattern must repeat first
++  e->tag = tag;
++  e->footprint = footprint;  // the most recent generation's footprint
++  e->lru = ++sms.clock;
++}
++
++static void sms_access(Addr lineAddr, Addr loadPC) {
++  if (!sms.on)
++    return;
++  Addr line = lineAddr >> LOG2(DCACHE_LINE_SIZE);
++  Addr region = line >> sms.shift;
++  uns off = (uns)(line & ((1u << sms.shift) - 1));
++
++  // Region already active: record the line in its footprint.
++  Sms_Agt_Entry* victim = &sms.agt[0];
++  for (uns i = 0; i < PREF_SMS_AGT_N; i++) {
++    Sms_Agt_Entry* a = &sms.agt[i];
++    if (a->valid && a->region == region) {
++      a->footprint |= 1ULL << off;
++      a->lru = ++sms.clock;
++      return;
++    }
++    if (!a->valid)
++      victim = a;
++    else if (victim->valid && a->lru < victim->lru)
++      victim = a;
++  }
++
++  // Trigger. The region pushed out of the active table ends its generation:
++  // store its footprint if it touched enough lines.
++  if (victim->valid && sms_popcount(victim->footprint) >= PREF_SMS_MIN_LINES)
++    sms_pht_store(victim->pht_index, victim->pht_tag, victim->footprint, 1ULL << victim->trig_off);
++
++  uns64 h = sms_mix(((uns64)loadPC << 6) ^ off);
++  uns index = (uns)(h % PREF_SMS_PHT_SETS);
++  uns tag = (uns)((h >> 40) & ((1u << PREF_SMS_PHT_TAG_BITS) - 1));
++  victim->valid = TRUE;
++  victim->region = region;
++  victim->pht_index = index;
++  victim->pht_tag = tag;
++  victim->trig_off = off;
++  victim->footprint = 1ULL << off;
++  victim->lru = ++sms.clock;
++
++  // Predict: prefetch the stored footprint for this (PC, offset), nearest lines first.
++  Sms_Pht_Entry* p = sms_pht_lookup(index, tag);
++  if (!p || !p->confirmed)
++    return;
++  p->lru = ++sms.clock;
++  uns64 want = p->footprint & ~(1ULL << off);
++  uns n = 1u << sms.shift, sent = 0;
++  Addr base = region << sms.shift;
++  for (uns d = 1; d < n && want && sent < PREF_SMS_MAX_DEGREE; d++) {
++    int cand[2] = {(int)off + (int)d, (int)off - (int)d};
++    for (uns k = 0; k < 2 && sent < PREF_SMS_MAX_DEGREE; k++) {
++      int o = cand[k];
++      if (o < 0 || o >= (int)n || !(want & (1ULL << o)))
++        continue;
++      want &= ~(1ULL << o);
++      if (!pref_addto_dest_req_queue(0, sms.dest, base + (Addr)o, sms.hwp->hwp_info->id))
++        return;  // queue full
++      sent++;
++    }
++  }
++}
++
++void pref_sms_dl0_miss(Addr lineAddr, Addr loadPC) {
++  sms_access(lineAddr, loadPC);
++}
++
++void pref_sms_dl0_hit(Addr lineAddr, Addr loadPC) {
++  sms_access(lineAddr, loadPC);
++}
++
++void pref_sms_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
++  sms_access(lineAddr, loadPC);
++}
+diff --git a/src/prefetcher/pref_sms.h b/src/prefetcher/pref_sms.h
+new file mode 100644
+index 0000000..f6efb9b
+--- /dev/null
++++ b/src/prefetcher/pref_sms.h
+@@ -0,0 +1,21 @@
++/* Lab4: spatial footprint prefetcher (SMS-style, Somogyi et al., ISCA 2006).
++ *
++ * Memory is split into regions (2KB by default). The first access to a region that
++ * is not being tracked is its trigger; from then on every line touched in the region
++ * is recorded as its footprint. When the region stops being tracked (pushed out of
++ * the active table), the footprint is stored in a pattern table indexed by the
++ * trigger load's PC and the trigger's offset within the region. The next trigger by
++ * the same load at the same offset prefetches the stored footprint, nearest lines
++ * first.
++ */
++#ifndef __PREF_SMS_H__
++#define __PREF_SMS_H__
++
++#include "prefetcher/pref_common.h"
++
++void pref_sms_init(HWP* hwp);
++void pref_sms_dl0_miss(Addr lineAddr, Addr loadPC);
++void pref_sms_dl0_hit(Addr lineAddr, Addr loadPC);
++void pref_sms_dl0_pref_hit(Addr lineAddr, Addr loadPC);
++
++#endif /* #ifndef __PREF_SMS_H__ */
+diff --git a/src/prefetcher/pref_sms.param.def b/src/prefetcher/pref_sms.param.def
+new file mode 100644
+index 0000000..c4ab1e8
+--- /dev/null
++++ b/src/prefetcher/pref_sms.param.def
+@@ -0,0 +1,34 @@
++/* Copyright 2020 HPS/SAFARI Research Groups
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy of
++ * this software and associated documentation files (the "Software"), to deal in
++ * the Software without restriction, including without limitation the rights to
++ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++ * of the Software, and to permit persons to whom the Software is furnished to do
++ * so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ */
++
++/* Lab4: spatial footprint prefetcher (SMS-style), trained at the DCACHE.
++   DEF_PARAM(  Option, Variable Name, Type, Function, Default Value, Const) */
++
++// Region size in cache lines (power of two, at most 64). 32 lines = 2KB.
++DEF_PARAM(pref_sms_region_lines, PREF_SMS_REGION_LINES, uns, uns, 32, )
++// Active regions tracked at once (their footprints are still being recorded).
++DEF_PARAM(pref_sms_agt_n, PREF_SMS_AGT_N, uns, uns, 64, )
++// Pattern table: sets x ways, indexed by a hash of (trigger load PC, trigger offset).
++DEF_PARAM(pref_sms_pht_sets, PREF_SMS_PHT_SETS, uns, uns, 512, )
++DEF_PARAM(pref_sms_pht_ways, PREF_SMS_PHT_WAYS, uns, uns, 2, )
++DEF_PARAM(pref_sms_pht_tag_bits, PREF_SMS_PHT_TAG_BITS, uns, uns, 10, )
++// Only remember footprints touching at least this many lines (including the trigger).
++DEF_PARAM(pref_sms_min_lines, PREF_SMS_MIN_LINES, uns, uns, 2, )
++// At most this many prefetches per trigger.
++DEF_PARAM(pref_sms_max_degree, PREF_SMS_MAX_DEGREE, uns, uns, 32, )
++// Only prefetch confirmed patterns: a key's footprint must repeat (overlap with its previous
++// footprint) before it is used, and only the lines common to both are kept.
++DEF_PARAM(pref_sms_confirm, PREF_SMS_CONFIRM, Flag, Flag, TRUE, )
++// With confirmation: 0 = keep only lines common to both generations (more accurate, can only
++// shrink); 1 = keep the latest footprint once confirmed (can grow back if objects vary).
++DEF_PARAM(pref_sms_keep_latest, PREF_SMS_KEEP_LATEST, Flag, Flag, TRUE, )
+diff --git a/src/prefetcher/pref_sms.param.h b/src/prefetcher/pref_sms.param.h
+new file mode 100644
+index 0000000..c0790c7
+--- /dev/null
++++ b/src/prefetcher/pref_sms.param.h
+@@ -0,0 +1,10 @@
++#ifndef __PREF_SMS_PARAM_H__
++#define __PREF_SMS_PARAM_H__
++
++#include "globals/global_types.h"
++
++#define DEF_PARAM(name, variable, type, func, def, const) extern const type variable;
++#include "pref_sms.param.def"
++#undef DEF_PARAM
++
++#endif
+diff --git a/src/prefetcher/pref_table.def b/src/prefetcher/pref_table.def
+index e7b34bf..342d0c7 100644
+--- a/src/prefetcher/pref_table.def
++++ b/src/prefetcher/pref_table.def
+@@ -84,6 +84,12 @@ HWP pref_table [] = {
+           pref_markov_umlc_miss,        		NULL,  	pref_markov_umlc_prefhit,   		
+ 	    pref_markov_ul1_miss, 		NULL,    pref_markov_ul1_prefhit  , NULL, NULL   }, 
+ 
++    { "sms",  NULL,   		pref_sms_init,  	NULL,
++                  NULL,
++	 	  pref_sms_dl0_miss,	pref_sms_dl0_hit,   	pref_sms_dl0_pref_hit,
++          NULL,        		NULL,  	NULL,
++	    NULL, 		NULL,    NULL  , NULL, NULL   },
++
+     { NULL,  NULL,   		NULL,    		NULL,
+                   NULL,
+ 		  NULL,        		NULL,      		NULL,      
+-- 
+2.43.0
+

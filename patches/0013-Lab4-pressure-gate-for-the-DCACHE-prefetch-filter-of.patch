@@ -1,0 +1,123 @@
+From 6b9a779de849cf02497e83a6d73a38c46297f677 Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Sun, 29 Nov 2026 08:35:51 +0000
+Subject: [PATCH 13/16] Lab4: pressure gate for the DCACHE prefetch filter (off
+ by default)
+
+With --pref_ppf_gate_permille N, the filter is enforced only while the DCACHE
+demand miss rate over the last pref_ppf_gate_window accesses is at least N per
+1000 accesses. While not enforced, every prefetch is admitted and the filter
+keeps training on outcomes, so it is ready when pressure returns.
+---
+ src/prefetcher/pref.param.def |  5 +++++
+ src/prefetcher/pref_common.c  |  8 ++++++--
+ src/prefetcher/pref_ppf.c     | 18 +++++++++++++++++-
+ src/prefetcher/pref_ppf.h     |  1 +
+ 4 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/prefetcher/pref.param.def b/src/prefetcher/pref.param.def
+index 563d74b..4d0f640 100644
+--- a/src/prefetcher/pref.param.def
++++ b/src/prefetcher/pref.param.def
+@@ -184,6 +184,11 @@ DEF_PARAM(pref_ppf_ptable_n, PREF_PPF_PTABLE_N, uns, uns, 512, )
+ DEF_PARAM(pref_ppf_rtable_n, PREF_PPF_RTABLE_N, uns, uns, 256, )
+ // Lab4: comma-separated prefetcher names the filter applies to (e.g. "markov,stream"); "" = all
+ DEF_PARAM( pref_ppf_types                      , PREF_PPF_TYPES                      , char*           , string             , ""        ,    )
++// Lab4: only enforce the filter while the DCACHE is under pressure: every gate_window demand
++// accesses, the filter is enforced if misses per 1000 accesses >= gate_permille (0 = always on).
++// While not enforced, every prefetch is admitted but the filter keeps training.
++DEF_PARAM(pref_ppf_gate_permille, PREF_PPF_GATE_PERMILLE, uns, uns, 0, )
++DEF_PARAM(pref_ppf_gate_window, PREF_PPF_GATE_WINDOW, uns, uns, 16384, )
+ DEF_PARAM(udp_weight_useful, UDP_WEIGHT_USEFUL, uns, uns, 4, )
+ DEF_PARAM(udp_weight_unuseful, UDP_WEIGHT_UNUSEFUL, uns, uns, 1, )
+ DEF_PARAM(udp_weight_positive_saturation, UDP_WEIGHT_POSITIVE_SATURATION, uns, uns, 2147483647, )
+diff --git a/src/prefetcher/pref_common.c b/src/prefetcher/pref_common.c
+index 9aecf55..fbe3255 100644
+--- a/src/prefetcher/pref_common.c
++++ b/src/prefetcher/pref_common.c
+@@ -274,6 +274,7 @@ void pref_dl0_miss(Addr line_addr, Addr load_PC) {
+     return;
+   if (PREF_PPF_ON) {  // Lab4: learn from misses on rejected lines; remember the trigger
+     ppf_on_demand_miss(line_addr);
++    ppf_on_access(TRUE);
+     ppf_set_trigger(load_PC, line_addr);
+   }
+   if (PREF_DL0_MISS_ON) {
+@@ -291,8 +292,10 @@ void pref_dl0_hit(Addr line_addr, Addr load_PC) {
+   int ii;
+   if (!PREF_FRAMEWORK_ON)
+     return;
+-  if (PREF_PPF_ON)
+-    ppf_set_trigger(load_PC, line_addr);  // Lab4
++  if (PREF_PPF_ON) {  // Lab4
++    ppf_on_access(FALSE);
++    ppf_set_trigger(load_PC, line_addr);
++  }
+   if (PREF_DL0_HIT_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_hit_func &&
+@@ -314,6 +317,7 @@ void pref_dl0_pref_hit(uns8 proc_id, Addr line_addr, Addr load_PC, uns8 prefetch
+ 
+   if (PREF_PPF_ON) {  // Lab4: an admitted prefetch was useful; remember the trigger
+     ppf_on_pref_hit(line_addr);
++    ppf_on_access(FALSE);
+     ppf_set_trigger(load_PC, line_addr);
+   }
+ 
+diff --git a/src/prefetcher/pref_ppf.c b/src/prefetcher/pref_ppf.c
+index a45150d..1306446 100644
+--- a/src/prefetcher/pref_ppf.c
++++ b/src/prefetcher/pref_ppf.c
+@@ -30,6 +30,8 @@ static Ppf_Entry* ppf_pt;  /* admitted prefetches, waiting for an outcome */
+ static Ppf_Entry* ppf_rt;  /* dropped or demoted prefetches */
+ static uns ppf_wn, ppf_pn, ppf_rn;
+ static Addr ppf_trig_pc, ppf_trig_line;
++static Counter ppf_win_access, ppf_win_miss;  /* pressure gate: current window */
++static Flag ppf_enforce;                       /* filter currently enforced */
+ 
+ static inline uns64 ppf_mix(uns64 x) {
+   x ^= x >> 33;
+@@ -49,6 +51,20 @@ void ppf_init(void) {
+   ppf_w = (int8*)calloc(PPF_NFEAT * ppf_wn, sizeof(int8));
+   ppf_pt = (Ppf_Entry*)calloc(ppf_pn, sizeof(Ppf_Entry));
+   ppf_rt = (Ppf_Entry*)calloc(ppf_rn, sizeof(Ppf_Entry));
++  ppf_win_access = ppf_win_miss = 0;
++  ppf_enforce = (PREF_PPF_GATE_PERMILLE == 0);  // gated: start off until pressure is seen
++}
++
++void ppf_on_access(Flag miss) {
++  if (!PREF_PPF_ON || !PREF_PPF_GATE_PERMILLE)
++    return;
++  ppf_win_access++;
++  if (miss)
++    ppf_win_miss++;
++  if (ppf_win_access >= PREF_PPF_GATE_WINDOW) {
++    ppf_enforce = (ppf_win_miss * 1000 >= (Counter)PREF_PPF_GATE_PERMILLE * ppf_win_access);
++    ppf_win_access = ppf_win_miss = 0;
++  }
+ }
+ 
+ void ppf_set_trigger(Addr load_PC, Addr line_addr) {
+@@ -121,7 +137,7 @@ Ppf_Decision ppf_filter(Addr line_index, uns8 prefetcher_id) {
+   uns16 idx[PPF_NFEAT];
+   ppf_features(line_index, prefetcher_id, idx);
+   int sum = ppf_score(idx);
+-  if (sum >= PREF_PPF_TAU_HI) {
++  if (sum >= PREF_PPF_TAU_HI || !ppf_enforce) {  // not enforced: admit, but keep learning
+     ppf_record(ppf_pt, ppf_pn, line_index, idx, sum);
+     return PPF_ADMIT;
+   }
+diff --git a/src/prefetcher/pref_ppf.h b/src/prefetcher/pref_ppf.h
+index 8459f0e..984daaf 100644
+--- a/src/prefetcher/pref_ppf.h
++++ b/src/prefetcher/pref_ppf.h
+@@ -21,5 +21,6 @@ Ppf_Decision ppf_filter(Addr line_index, uns8 prefetcher_id);
+ void ppf_on_pref_hit(Addr line_addr);     /* first demand hit on a prefetched DCACHE line */
+ void ppf_on_evict_unused(Addr line_addr); /* a prefetched line evicted without being used */
+ void ppf_on_demand_miss(Addr line_addr);  /* a demand DCACHE miss */
++void ppf_on_access(Flag miss);             /* every demand DCACHE access (pressure gate) */
+ 
+ #endif /* #ifndef __PREF_PPF_H__ */
+-- 
+2.43.0
+

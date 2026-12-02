@@ -1,0 +1,84 @@
+From 6ea689fa951864a21bf7905992554eb7c13a15c6 Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Mon, 23 Nov 2026 15:41:24 +0000
+Subject: [PATCH 08/16] Lab4: Markov hashed set index and counter saturation
+ (defaults unchanged)
+
+- hash_index: choose the table set from a mixed hash of the line address
+  instead of its low bits, so regularly spaced lines (e.g. 4096 lines apart)
+  don't all map to one set; tags stay full addresses
+- count_max: saturate successor counters (3 = 2-bit), so LFU replacement
+  behaves like hardware-width counters
+---
+ src/prefetcher/pref_markov.c         | 20 +++++++++++++++++---
+ src/prefetcher/pref_markov.param.def |  5 +++++
+ 2 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/src/prefetcher/pref_markov.c b/src/prefetcher/pref_markov.c
+index 3de71a8..c2322d1 100644
+--- a/src/prefetcher/pref_markov.c
++++ b/src/prefetcher/pref_markov.c
+@@ -200,11 +200,24 @@ void pref_markov_dl0_miss(Addr lineAddr, Addr loadPC) {
+   pref_markov_send_prefetches(&markov_prefetchers_array.markov_hwp_core_dcache[0], 0, lineAddr);
+ }
+ 
++/* Lab4: table set for a line address. With pref_markov_hash_index, higher address bits are
++   folded in so lines that share their low bits (regularly spaced data) don't all collide. */
++static inline unsigned markov_set_index(Pref_Markov* markov_hwp, Addr lineAddr) {
++  uns64 x = (uns64)(lineAddr >> LOG2(L1_LINE_SIZE));
++  if (PREF_MARKOV_HASH_INDEX) {
++    x ^= x >> 13;
++    x ^= x >> 29;
++    x *= 0x9E3779B97F4A7C15ULL;  // multiplicative mix
++    x >>= 20;
++  }
++  return (unsigned)(x % markov_hwp->num_entries);
++}
++
+ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core, uns8 proc_id, Addr current_addr,
+                               Flag true_miss) {
+   unsigned ii = 0;
+   Addr last_miss_addr = last_miss_addr_core[proc_id];
+-  unsigned table_index = (last_miss_addr >> LOG2(L1_LINE_SIZE)) % markov_hwp->num_entries;
++  unsigned table_index = markov_set_index(markov_hwp, last_miss_addr);
+   Flag new_entry = 0;
+   Markov_Table_Entry temp = {0};
+ 
+@@ -217,7 +230,8 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+     if (markov_hwp->markov_table[table_index][ii].valid) {
+       if ((markov_hwp->markov_table[table_index][ii].next_addr == current_addr) &&
+           (markov_hwp->markov_table[table_index][ii].tag == last_miss_addr)) {
+-        if (markov_hwp->markov_table[table_index][ii].count < MAX_CTR)
++        if (markov_hwp->markov_table[table_index][ii].count <
++            (PREF_MARKOV_COUNT_MAX ? (Counter)PREF_MARKOV_COUNT_MAX : MAX_CTR))  // Lab4: hardware-width counters
+           markov_hwp->markov_table[table_index][ii].count++;  // only used for
+                                                               // LFU, not used
+                                                               // for LRU
+@@ -274,7 +288,7 @@ void pref_markov_send_prefetches(Pref_Markov* markov_hwp, uns8 proc_id, Addr mis
+   Addr cur = miss_lineAddr;
+   uns depth = markov_hwp->depth ? markov_hwp->depth : 1;
+   for (uns d = 0; d < depth; d++) {
+-    unsigned table_index = (cur >> LOG2(L1_LINE_SIZE)) % markov_hwp->num_entries;
++    unsigned table_index = markov_set_index(markov_hwp, cur);
+     uns width = (d == 0) ? markov_hwp->num_next_states : markov_hwp->chain_width;
+     uns sent = 0;
+     Addr next = 0;
+diff --git a/src/prefetcher/pref_markov.param.def b/src/prefetcher/pref_markov.param.def
+index 44d935c..5dd16bc 100644
+--- a/src/prefetcher/pref_markov.param.def
++++ b/src/prefetcher/pref_markov.param.def
+@@ -66,6 +66,11 @@ DEF_PARAM(pref_markov_chain_width         , PREF_MARKOV_CHAIN_WIDTH         , un
+ // Lab4: chain depth / width for the instance trained at the MLC (0 = use pref_markov_depth/chain_width)
+ DEF_PARAM(pref_markov_mlc_depth           , PREF_MARKOV_MLC_DEPTH           , uns     , uns       , 0           ,      )
+ DEF_PARAM(pref_markov_mlc_chain_width     , PREF_MARKOV_MLC_CHAIN_WIDTH     , uns     , uns       , 0           ,      )
++// Lab4: pick the table set from a hash of the line address instead of its low bits
++// (spreads regularly spaced lines across sets; tags stay full addresses)
++DEF_PARAM(pref_markov_hash_index          , PREF_MARKOV_HASH_INDEX          , Flag    , Flag      , FALSE       ,      )
++// Lab4: saturate successor counters at this value (3 = 2-bit counters; 0 = unbounded, original)
++DEF_PARAM(pref_markov_count_max           , PREF_MARKOV_COUNT_MAX           , uns     , uns       , 0           ,      )
+ DEF_PARAM(pref_markov_send_on_pref_hit    , PREF_MARKOV_SEND_ON_PREF_HIT    , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_update_on_pref_hit  , PREF_MARKOV_UPDATE_ON_PREF_HIT  , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_table_update_policy , PREF_MARKOV_TABLE_UPDATE_POLICY , uns8    , uns8      , 0           ,      ) // 0=LRU, 1=LFU
+-- 
+2.43.0
+

@@ -1,0 +1,82 @@
+From f3fca2a331e00026a1c94c7084f9a2334d8c206f Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Fri, 20 Nov 2026 19:16:07 +0000
+Subject: [PATCH 07/16] Lab4: per-level Markov chain depth/width (defaults
+ unchanged)
+
+The MLC-trained Markov instance can use pref_markov_mlc_depth and
+pref_markov_mlc_chain_width (0 = use pref_markov_depth / chain_width), so the
+MLC can chain deep while the small DCACHE chains shallow.
+---
+ src/prefetcher/pref_markov.c         | 10 ++++++++--
+ src/prefetcher/pref_markov.h         |  2 ++
+ src/prefetcher/pref_markov.param.def |  3 +++
+ 3 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/prefetcher/pref_markov.c b/src/prefetcher/pref_markov.c
+index 99fad51..3de71a8 100644
+--- a/src/prefetcher/pref_markov.c
++++ b/src/prefetcher/pref_markov.c
+@@ -90,6 +90,8 @@ void pref_markov_init(HWP* hwp) {
+       markov_prefetchers_array.markov_hwp_core_umlc[i].type = umlc_dest;
+       markov_prefetchers_array.markov_hwp_core_umlc[i].num_entries = PREF_MARKOV_MLC_NUM_ENTRIES;  // 0 = global
+       markov_prefetchers_array.markov_hwp_core_umlc[i].num_next_states = PREF_MARKOV_MLC_NUM_NEXT_STATES;
++      markov_prefetchers_array.markov_hwp_core_umlc[i].depth = PREF_MARKOV_MLC_DEPTH;  // 0 = global
++      markov_prefetchers_array.markov_hwp_core_umlc[i].chain_width = PREF_MARKOV_MLC_CHAIN_WIDTH;
+     }
+     markov_prefetchers_array.last_miss_addr_core_umlc = malloc(sizeof(Addr) * NUM_CORES);
+     init_markov(hwp, markov_prefetchers_array.markov_hwp_core_umlc, markov_prefetchers_array.last_miss_addr_core_umlc);
+@@ -115,6 +117,10 @@ void init_markov(HWP* hwp, Pref_Markov* markov_hwp_core, Addr* last_miss_addr_co
+       markov_hwp->num_entries = PREF_MARKOV_NUM_ENTRIES;
+     if (!markov_hwp->num_next_states)
+       markov_hwp->num_next_states = PREF_MARKOV_NUM_NEXT_STATES;
++    if (!markov_hwp->depth)
++      markov_hwp->depth = PREF_MARKOV_DEPTH ? PREF_MARKOV_DEPTH : 1;
++    if (!markov_hwp->chain_width)
++      markov_hwp->chain_width = PREF_MARKOV_CHAIN_WIDTH;
+ 
+     markov_hwp->markov_table = (Markov_Table_Entry**)calloc(markov_hwp->num_entries, sizeof(Markov_Table_Entry*));
+     for (ii = 0; ii < markov_hwp->num_entries; ii++) {
+@@ -266,10 +272,10 @@ void pref_markov_send_prefetches(Pref_Markov* markov_hwp, uns8 proc_id, Addr mis
+   // Lab4: with pref_markov_depth > 1, follow the most recent successor further ahead
+   // (depth 1 sends every successor of the miss, exactly as before).
+   Addr cur = miss_lineAddr;
+-  uns depth = PREF_MARKOV_DEPTH ? PREF_MARKOV_DEPTH : 1;
++  uns depth = markov_hwp->depth ? markov_hwp->depth : 1;
+   for (uns d = 0; d < depth; d++) {
+     unsigned table_index = (cur >> LOG2(L1_LINE_SIZE)) % markov_hwp->num_entries;
+-    uns width = (d == 0) ? markov_hwp->num_next_states : PREF_MARKOV_CHAIN_WIDTH;
++    uns width = (d == 0) ? markov_hwp->num_next_states : markov_hwp->chain_width;
+     uns sent = 0;
+     Addr next = 0;
+     for (unsigned ii = 0; ii < markov_hwp->num_next_states; ii++) {
+diff --git a/src/prefetcher/pref_markov.h b/src/prefetcher/pref_markov.h
+index 381c29c..b0447a8 100644
+--- a/src/prefetcher/pref_markov.h
++++ b/src/prefetcher/pref_markov.h
+@@ -43,6 +43,8 @@ typedef struct Pref_Markov_Struct {
+   HWP_Type type;
+   uns num_entries;      // Lab4: per-instance table size (sets)
+   uns num_next_states;  // Lab4: per-instance successors per set
++  uns depth;            // Lab4: per-instance chain depth (0 = pref_markov_depth)
++  uns chain_width;      // Lab4: per-instance chain width (0 = pref_markov_chain_width)
+ } Pref_Markov;
+ 
+ typedef struct {
+diff --git a/src/prefetcher/pref_markov.param.def b/src/prefetcher/pref_markov.param.def
+index faafe96..44d935c 100644
+--- a/src/prefetcher/pref_markov.param.def
++++ b/src/prefetcher/pref_markov.param.def
+@@ -63,6 +63,9 @@ DEF_PARAM(pref_markov_prefhit_as_miss     , PREF_MARKOV_PREFHIT_AS_MISS     , Fl
+ // beyond the first step, prefetch up to chain_width successors per step
+ DEF_PARAM(pref_markov_depth               , PREF_MARKOV_DEPTH               , uns     , uns       , 1           ,      )
+ DEF_PARAM(pref_markov_chain_width         , PREF_MARKOV_CHAIN_WIDTH         , uns     , uns       , 1           ,      )
++// Lab4: chain depth / width for the instance trained at the MLC (0 = use pref_markov_depth/chain_width)
++DEF_PARAM(pref_markov_mlc_depth           , PREF_MARKOV_MLC_DEPTH           , uns     , uns       , 0           ,      )
++DEF_PARAM(pref_markov_mlc_chain_width     , PREF_MARKOV_MLC_CHAIN_WIDTH     , uns     , uns       , 0           ,      )
+ DEF_PARAM(pref_markov_send_on_pref_hit    , PREF_MARKOV_SEND_ON_PREF_HIT    , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_update_on_pref_hit  , PREF_MARKOV_UPDATE_ON_PREF_HIT  , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_table_update_policy , PREF_MARKOV_TABLE_UPDATE_POLICY , uns8    , uns8      , 0           ,      ) // 0=LRU, 1=LFU
+-- 
+2.43.0
+

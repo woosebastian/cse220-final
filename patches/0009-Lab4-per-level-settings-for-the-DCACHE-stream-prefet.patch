@@ -1,0 +1,246 @@
+From 74eebed2fc3ddbd453d7af9c16191ed7134e9145 Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Mon, 23 Nov 2026 16:49:28 +0000
+Subject: [PATCH 09/16] Lab4: per-level settings for the DCACHE stream
+ prefetcher (defaults unchanged)
+
+The DCACHE-trained stream instance can override the global stream settings
+with pref_stream_dl0_{buffer_n,prefetch_n,start_dis,length,train_num}
+(0 = use the global value). The LLC instance used by the golden_cove baseline
+keeps the global stream_* values.
+---
+ src/prefetcher/pref_stream.c    | 51 +++++++++++++++++++--------------
+ src/prefetcher/pref_stream.h    |  5 +++-
+ src/prefetcher/stream.param.def |  7 +++++
+ 3 files changed, 40 insertions(+), 23 deletions(-)
+
+diff --git a/src/prefetcher/pref_stream.c b/src/prefetcher/pref_stream.c
+index eaf91da..fff8671 100644
+--- a/src/prefetcher/pref_stream.c
++++ b/src/prefetcher/pref_stream.c
+@@ -110,40 +110,45 @@ void pref_stream_init(HWP* hwp) {
+     stream_prefetchers_array.pref_stream_core_dcache = (Pref_Stream*)calloc(NUM_CORES, sizeof(Pref_Stream));
+     for (uns p = 0; p < NUM_CORES; p++)
+       stream_prefetchers_array.pref_stream_core_dcache[p].type = dcache_dest;
+-    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_dcache);
++    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_dcache, TRUE);
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC)) {
+     HWP_Type umlc_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
+     stream_prefetchers_array.pref_stream_core_umlc = (Pref_Stream*)calloc(NUM_CORES, sizeof(Pref_Stream));
+     for (uns p = 0; p < NUM_CORES; p++)
+       stream_prefetchers_array.pref_stream_core_umlc[p].type = umlc_dest;
+-    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_umlc);
++    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_umlc, FALSE);
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UL1)) {
+     HWP_Type ul1_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UL1);
+     stream_prefetchers_array.pref_stream_core_ul1 = (Pref_Stream*)calloc(NUM_CORES, sizeof(Pref_Stream));
+     for (uns p = 0; p < NUM_CORES; p++)
+       stream_prefetchers_array.pref_stream_core_ul1[p].type = ul1_dest;
+-    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_ul1);
++    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_ul1, FALSE);
+   }
+ }
+ 
+-void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
++void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core, Flag dl0) {
+   uns8 proc_id;
++  // Lab4: the DCACHE instance may override the global stream settings
++#define DL0_OR(param, global) ((dl0 && (param)) ? (param) : (global))
+   for (proc_id = 0; proc_id < NUM_CORES; proc_id++) {
+     pref_stream_core[proc_id].hwp_info = hwp->hwp_info;
++    pref_stream_core[proc_id].buffer_n = DL0_OR(PREF_STREAM_DL0_BUFFER_N, STREAM_BUFFER_N);
++    pref_stream_core[proc_id].start_dis = DL0_OR(PREF_STREAM_DL0_START_DIS, STREAM_START_DIS);
++    pref_stream_core[proc_id].init_length = DL0_OR(PREF_STREAM_DL0_LENGTH, STREAM_LENGTH);
+ 
+     if (PREF_STREAM_PER_CORE_ENABLE) {
+-      pref_stream_core[proc_id].stream = (Stream_Buffer*)calloc(STREAM_BUFFER_N, sizeof(Stream_Buffer));
+-      memset(pref_stream_core[proc_id].stream, 0, STREAM_BUFFER_N * sizeof(Stream_Buffer));
++      pref_stream_core[proc_id].stream = (Stream_Buffer*)calloc(pref_stream_core[proc_id].buffer_n, sizeof(Stream_Buffer));
++      memset(pref_stream_core[proc_id].stream, 0, pref_stream_core[proc_id].buffer_n * sizeof(Stream_Buffer));
+       pref_stream_core[proc_id].train_filter = (Addr*)calloc(TRAIN_FILTER_SIZE, sizeof(Addr));
+       memset(pref_stream_core[proc_id].train_filter, 0, TRAIN_FILTER_SIZE * sizeof(Addr));
+       pref_stream_core[proc_id].train_filter_no = (int*)malloc(sizeof(int));
+       *(pref_stream_core[proc_id].train_filter_no) = 0;
+     }
+ 
+-    pref_stream_core[proc_id].train_num = STREAM_TRAIN_NUM;
+-    pref_stream_core[proc_id].distance = STREAM_LENGTH;
++    pref_stream_core[proc_id].train_num = DL0_OR(PREF_STREAM_DL0_TRAIN_NUM, STREAM_TRAIN_NUM);
++    pref_stream_core[proc_id].distance = DL0_OR(PREF_STREAM_DL0_LENGTH, STREAM_LENGTH);
+     pref_stream_core[proc_id].pref_degree_vals[0] = 4;
+     pref_stream_core[proc_id].pref_degree_vals[1] = 8;
+     pref_stream_core[proc_id].pref_degree_vals[2] = 16;
+@@ -151,7 +156,7 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
+     pref_stream_core[proc_id].pref_degree_vals[4] = 64;
+     pref_stream_core[proc_id].pref_degree_vals[5] = 64;
+ 
+-    pref_stream_core[proc_id].num_tosend = STREAM_PREFETCH_N;
++    pref_stream_core[proc_id].num_tosend = DL0_OR(PREF_STREAM_DL0_PREFETCH_N, STREAM_PREFETCH_N);
+     pref_stream_core[proc_id].num_tosend_vals[0] = 1;
+     pref_stream_core[proc_id].num_tosend_vals[1] = 1;
+     pref_stream_core[proc_id].num_tosend_vals[2] = 2;
+@@ -161,8 +166,8 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
+   }
+ 
+   if (!PREF_STREAM_PER_CORE_ENABLE) {
+-    pref_stream_core[0].stream = (Stream_Buffer*)calloc(STREAM_BUFFER_N, sizeof(Stream_Buffer));
+-    memset(pref_stream_core[0].stream, 0, STREAM_BUFFER_N * sizeof(Stream_Buffer));
++    pref_stream_core[0].stream = (Stream_Buffer*)calloc(pref_stream_core[0].buffer_n, sizeof(Stream_Buffer));
++    memset(pref_stream_core[0].stream, 0, pref_stream_core[0].buffer_n * sizeof(Stream_Buffer));
+     pref_stream_core[0].train_filter = (Addr*)calloc(TRAIN_FILTER_SIZE, sizeof(Addr));
+     memset(pref_stream_core[0].train_filter, 0, TRAIN_FILTER_SIZE * sizeof(Addr));
+     pref_stream_core[0].train_filter_no = (int*)malloc(sizeof(int));
+@@ -176,6 +181,8 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
+   }
+ }
+ 
++#undef DL0_OR
++
+ void pref_stream_train(Pref_Stream* pref_stream, uns8 proc_id, Addr line_addr, Addr load_PC, uns32 global_hist,
+                        Flag create, Flag is_mlc) /* line_addr: the first
+                                        address of the cache
+@@ -312,7 +319,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+           "extra_dis should not be used when altering prefetcher state\n");
+ 
+   // First check for a trained buffer
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->sp <= line_index) && (stream->ep + extra_dis >= line_index) && (stream->dir == 1)) ||
+@@ -327,7 +334,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+   }
+ 
+   if (train || create) {
+-    for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++    for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+       Stream_Buffer* stream = &pref_stream->stream[ii];
+       if (stream->valid && !stream->trained) {
+         if ((stream->sp <= (line_index + STREAM_TRAIN_LENGTH)) && (stream->sp >= (line_index - STREAM_TRAIN_LENGTH))) {
+@@ -343,7 +350,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+             if (stream->train_hit > pref_stream->train_num) {
+               stream->trained = TRUE;
+               stream->start_vline = stream->sp;
+-              stream->ep = (dir > 0) ? line_index + STREAM_START_DIS : line_index - STREAM_START_DIS;  // BUG: 57
++              stream->ep = (dir > 0) ? line_index + pref_stream->start_dis : line_index - pref_stream->start_dis;  // BUG: 57
+               // check for address space overflow
+               if (get_proc_id_from_cmp_addr(stream->ep << LOG2(DCACHE_LINE_SIZE)) != proc_id) {
+                 stream->valid = FALSE;
+@@ -368,7 +375,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+ 
+   if (create) {
+     // search for invalid buffer
+-    for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++    for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+       if (!pref_stream->stream[ii].valid) {
+         lru_index = ii;
+         break;
+@@ -380,7 +387,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+     if (lru_index == -1) {
+       lru_index = 0;
+ 
+-      for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++      for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+         if (pref_stream->stream[ii].lru < pref_stream->stream[lru_index].lru) {
+           lru_index = ii;
+         }
+@@ -405,7 +412,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+     lru_stream->buffer_full = FALSE;
+     lru_stream->pause = 0;
+ 
+-    lru_stream->length = STREAM_LENGTH;
++    lru_stream->length = pref_stream->init_length;
+     lru_stream->pref_issued = 0;
+     lru_stream->pref_useful = 0;
+ 
+@@ -499,7 +506,7 @@ void pref_stream_remove_redundant_stream(Pref_Stream* pref_stream, int hit_index
+   int ii;
+   Stream_Buffer* hit_stream = &pref_stream->stream[hit_index];
+ 
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (ii == hit_index || !stream->valid)
+       continue;
+@@ -524,7 +531,7 @@ void pref_stream_acc_ul1_useful(Pref_Stream* pref_stream, Addr line_index) {
+   uns ii;
+   if (!pref_stream)
+     return;
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->start_vline <= line_index) && (stream->ep >= line_index) && (stream->dir == 1)) ||
+@@ -540,7 +547,7 @@ void pref_stream_acc_ul1_issued(Pref_Stream* pref_stream, Addr line_index) {
+   uns ii;
+   if (!pref_stream)
+     return;
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->start_vline <= line_index) && (stream->ep >= line_index) && (stream->dir == 1)) ||
+@@ -555,7 +562,7 @@ void pref_stream_acc_ul1_issued(Pref_Stream* pref_stream, Addr line_index) {
+ // IGNORE
+ void pref_stream_throttle_streams(Pref_Stream* pref_stream, Addr line_index) {
+   int ii;
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->ep - PREF_ACC_DISTANCE_10 <= line_index) && (stream->ep >= line_index) && (stream->dir == 1)) ||
+@@ -584,7 +591,7 @@ void pref_stream_per_core_done(uns proc_id) {
+   for (uns cc = 0; cc < sizeof(cores) / sizeof(cores[0]); cc++) {
+     if (!cores[cc])
+       continue;
+-    for (uns ii = 0; ii < STREAM_BUFFER_N; ii++) {
++    for (uns ii = 0; ii < cores[cc][proc_id].buffer_n; ii++) {
+       Stream_Buffer* stream = &cores[cc][proc_id].stream[ii];
+       if (PREF_STREAM_PER_CORE_ENABLE || (stream->sp >> (58 - LOG2(DCACHE_LINE_SIZE))) == proc_id) {
+         collect_stream_stats(stream);
+diff --git a/src/prefetcher/pref_stream.h b/src/prefetcher/pref_stream.h
+index fc0577a..4fb1535 100644
+--- a/src/prefetcher/pref_stream.h
++++ b/src/prefetcher/pref_stream.h
+@@ -75,6 +75,9 @@ typedef struct Pref_Stream_struct {
+ 
+   uns train_num;  // With pref accuracy, dynamically tune the train length
+   uns distance;
++  uns buffer_n;     // Lab4: per-instance number of stream buffers
++  uns start_dis;    // Lab4: per-instance start distance
++  uns init_length;  // Lab4: per-instance initial stream length
+   uns pref_degree_vals[10];
+ 
+   uns num_tosend;
+@@ -102,7 +105,7 @@ void pref_stream_umlc_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global
+ void pref_stream_dl0_miss(Addr lineAddr, Addr loadPC);
+ void pref_stream_dl0_hit(Addr lineAddr, Addr loadPC);
+ /*************************************************************/
+-void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core);
++void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core, Flag dl0);
+ void pref_stream_train(Pref_Stream* pref_stream, uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist,
+                        Flag create, Flag is_mlc);
+ 
+diff --git a/src/prefetcher/stream.param.def b/src/prefetcher/stream.param.def
+index 25a77a0..552778e 100644
+--- a/src/prefetcher/stream.param.def
++++ b/src/prefetcher/stream.param.def
+@@ -64,6 +64,13 @@ DEF_PARAM(stream_length                     , STREAM_LENGTH                  , u
+ DEF_PARAM(stream_full_n                     , STREAM_FULL_N                  , uns    , uns       ,1         ,      ) 
+ DEF_PARAM(stream_train_length               , STREAM_TRAIN_LENGTH            , uns    , uns       ,16        ,      ) 
+ DEF_PARAM(stream_train_num                  , STREAM_TRAIN_NUM               , uns    , uns       ,1        ,      ) 
++// Lab4: settings for the DCACHE-trained stream instance only (0 = use the global stream_* value).
++// The LLC instance (golden_cove baseline) keeps the global values.
++DEF_PARAM(pref_stream_dl0_buffer_n         , PREF_STREAM_DL0_BUFFER_N        , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_prefetch_n       , PREF_STREAM_DL0_PREFETCH_N      , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_start_dis        , PREF_STREAM_DL0_START_DIS       , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_length           , PREF_STREAM_DL0_LENGTH          , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_train_num        , PREF_STREAM_DL0_TRAIN_NUM       , uns    , uns       , 0         ,      ) 
+ DEF_PARAM(pref_acc_use_cache                , PREF_ACC_USE_CACHE             , Flag   , Flag       ,FALSE   ,      ) 
+ DEF_PARAM(stream_stall_on_queue_full        , STREAM_STALL_ON_QUEUE_FULL     , Flag   , Flag       ,FALSE   ,      ) 
+ 
+-- 
+2.43.0
+

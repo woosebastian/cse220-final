@@ -1,0 +1,223 @@
+From e8331892b8179cb2bf74a7b45cd201aa6d6c5b66 Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Mon, 16 Nov 2026 17:50:45 +0000
+Subject: [PATCH 01/16] Lab4: stridepc fixes and extensions (all off by
+ default)
+
+- fix_neg_stride: signed start-distance math so negative strides prefetch
+- ignore_same_line: same-line accesses no longer force a retrain
+- train_on_pref_hit: train on the first demand hit to a prefetched line
+- cap_lookahead: distance bounds how far the frontier runs ahead
+- mlc_distance/mlc_degree: separate lookahead for the MLC-trained instance
+- far_on/far_distance/far_degree: DCACHE-trained instance also prefetches
+  farther ahead into the MLC
+---
+ src/prefetcher/pref_stridepc.c         | 71 +++++++++++++++++++++++++-
+ src/prefetcher/pref_stridepc.h         |  5 ++
+ src/prefetcher/pref_stridepc.param.def | 17 ++++++
+ src/prefetcher/pref_table.def          |  4 +-
+ 4 files changed, 93 insertions(+), 4 deletions(-)
+
+diff --git a/src/prefetcher/pref_stridepc.c b/src/prefetcher/pref_stridepc.c
+index f936567..2fc2914 100644
+--- a/src/prefetcher/pref_stridepc.c
++++ b/src/prefetcher/pref_stridepc.c
+@@ -80,6 +80,10 @@ void pref_stridepc_init(HWP* hwp) {
+     for (uns i = 0; i < NUM_CORES; i++)
+       stridepc_prefetche_array.stridepc_hwp_core_dcache[i].type = dcache_dest;
+     init_stridepc(hwp, stridepc_prefetche_array.stridepc_hwp_core_dcache);
++    for (uns i = 0; i < NUM_CORES; i++) {
++      stridepc_prefetche_array.stridepc_hwp_core_dcache[i].distance = PREF_STRIDEPC_DISTANCE;
++      stridepc_prefetche_array.stridepc_hwp_core_dcache[i].degree = PREF_STRIDEPC_DEGREE;
++    }
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC)) {
+     HWP_Type umlc_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
+@@ -87,6 +91,12 @@ void pref_stridepc_init(HWP* hwp) {
+     for (uns i = 0; i < NUM_CORES; i++)
+       stridepc_prefetche_array.stridepc_hwp_core_umlc[i].type = umlc_dest;
+     init_stridepc(hwp, stridepc_prefetche_array.stridepc_hwp_core_umlc);
++    for (uns i = 0; i < NUM_CORES; i++) {
++      stridepc_prefetche_array.stridepc_hwp_core_umlc[i].distance =
++          PREF_STRIDEPC_MLC_DISTANCE ? PREF_STRIDEPC_MLC_DISTANCE : PREF_STRIDEPC_DISTANCE;
++      stridepc_prefetche_array.stridepc_hwp_core_umlc[i].degree =
++          PREF_STRIDEPC_MLC_DEGREE ? PREF_STRIDEPC_MLC_DEGREE : PREF_STRIDEPC_DEGREE;
++    }
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UL1)) {
+     HWP_Type ul1_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UL1);
+@@ -94,6 +104,10 @@ void pref_stridepc_init(HWP* hwp) {
+     for (uns i = 0; i < NUM_CORES; i++)
+       stridepc_prefetche_array.stridepc_hwp_core_ul1[i].type = ul1_dest;
+     init_stridepc(hwp, stridepc_prefetche_array.stridepc_hwp_core_ul1);
++    for (uns i = 0; i < NUM_CORES; i++) {
++      stridepc_prefetche_array.stridepc_hwp_core_ul1[i].distance = PREF_STRIDEPC_DISTANCE;
++      stridepc_prefetche_array.stridepc_hwp_core_ul1[i].degree = PREF_STRIDEPC_DEGREE;
++    }
+   }
+ }
+ 
+@@ -131,6 +145,24 @@ void pref_stridepc_dl0_miss(Addr lineAddr, Addr loadPC) {
+   pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_dcache[0], 0, lineAddr, loadPC, FALSE);
+ }
+ 
++/* Lab4: first demand hit to a line this prefetcher brought in. Without this hook the
++   load's accesses to prefetched lines are invisible, so once prefetching works the
++   entry stops advancing until the next miss. */
++void pref_stridepc_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
++  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT)
++    pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_dcache[0], 0, lineAddr, loadPC, TRUE);
++}
++
++void pref_stridepc_umlc_pref_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
++  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT)
++    pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_umlc[proc_id], proc_id, lineAddr, loadPC, TRUE);
++}
++
++/* Lab4: how many strides the frontier is ahead of the current access (both directions). */
++static inline int64 stridepc_strides_ahead(Addr frontier, Addr curr, int stride) {
++  return ((int64)(frontier - curr)) / (int64)stride;
++}
++
+ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAddr, Addr loadPC, Flag is_hit) {
+   int ii;
+   int idx = -1;
+@@ -190,13 +222,23 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+     if (entry->train_num == PREF_STRIDEPC_TRAINNUM) {
+       entry->trained = TRUE;
+       entry->start_index = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+-      entry->pref_last_index = entry->start_index + (PREF_STRIDEPC_STARTDIS * entry->stride);
++      if (PREF_STRIDEPC_FIX_NEG_STRIDE)  // Lab4: signed math, so negative strides work
++        entry->pref_last_index = entry->start_index + (int64)PREF_STRIDEPC_STARTDIS * (int64)entry->stride;
++      else
++        entry->pref_last_index = entry->start_index + (PREF_STRIDEPC_STARTDIS * entry->stride);
++      entry->far_last_index = entry->pref_last_index;
+       entry->pref_sent = 0;
+     }
+   } else {
+     Addr pref_index;
+     Addr curr_idx = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+ 
++    // Lab4: another access to the same line says nothing about the stride. The original
++    // code treats it as a stride change and retrains, so loads that touch each line
++    // several times (sub-line strides) keep retraining and never prefetch.
++    if (PREF_STRIDEPC_IGNORE_SAME_LINE && stride == 0)
++      return;
++
+     if (entry->pref_sent)
+       entry->pref_sent--;
+ 
+@@ -204,7 +246,15 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+         (((stride > 0) && (curr_idx >= entry->start_index) && (curr_idx <= entry->pref_last_index)) ||
+          ((stride < 0) && (curr_idx <= entry->start_index) && (curr_idx >= entry->pref_last_index)))) {
+       // all good. continue sending out prefetches
+-      for (ii = 0; (ii < PREF_STRIDEPC_DEGREE && entry->pref_sent < PREF_STRIDEPC_DISTANCE); ii++, entry->pref_sent++) {
++      // Lab4: with the cap, "distance" bounds how far the frontier runs ahead of the
++      // current access. Without it (original), a load that touches the same line many
++      // times advances the frontier on every touch, so it can run arbitrarily far ahead.
++      for (ii = 0; (ii < (int)stridepc_hwp->degree &&
++                    (PREF_STRIDEPC_CAP_LOOKAHEAD
++                         ? stridepc_strides_ahead(entry->pref_last_index, curr_idx, entry->stride) <
++                               (int64)stridepc_hwp->distance
++                         : entry->pref_sent < stridepc_hwp->distance));
++           ii++, entry->pref_sent++) {
+         pref_index = entry->pref_last_index + entry->stride;
+ 
+         ASSERT(proc_id, proc_id == (pref_index >> (58 - LOG2(DCACHE_LINE_SIZE))));
+@@ -218,6 +268,23 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+         // q is full
+         entry->pref_last_index = pref_index;
+       }
++
++      // Lab4: dual destination. The DCACHE-trained instance also runs a second,
++      // farther frontier whose prefetches fill the MLC, so the near DCACHE prefetches
++      // later find their lines in the MLC instead of waiting on DRAM.
++      if (PREF_STRIDEPC_FAR_ON && stridepc_hwp->type == PREF_TO_DCACHE && !PREF_STRIDEPC_USELOADADDR) {
++        if (stridepc_strides_ahead(entry->far_last_index, entry->pref_last_index, entry->stride) < 0)
++          entry->far_last_index = entry->pref_last_index;  // never trail the near frontier
++        for (ii = 0; ii < (int)PREF_STRIDEPC_FAR_DEGREE &&
++                     stridepc_strides_ahead(entry->far_last_index, curr_idx, entry->stride) <
++                         (int64)PREF_STRIDEPC_FAR_DISTANCE;
++             ii++) {
++          pref_index = entry->far_last_index + entry->stride;
++          if (!pref_addto_dest_req_queue(proc_id, PREF_TO_UMLC, pref_index, stridepc_hwp->hwp_info->id))
++            break;  // MLC prefetch queue is full
++          entry->far_last_index = pref_index;
++        }
++      }
+     } else {
+       // stride has changed...
+       // lets retrain
+diff --git a/src/prefetcher/pref_stridepc.h b/src/prefetcher/pref_stridepc.h
+index a5729d1..5762e92 100644
+--- a/src/prefetcher/pref_stridepc.h
++++ b/src/prefetcher/pref_stridepc.h
+@@ -38,6 +38,7 @@ typedef struct StridePC_Table_Entry_Struct {
+   Addr load_addr;
+   Addr start_index;
+   Addr pref_last_index;
++  Addr far_last_index;  // Lab4: frontier of the far (MLC-destined) prefetches
+   int stride;
+ 
+   Counter train_num;
+@@ -49,6 +50,8 @@ typedef struct Pref_StridePC_Struct {
+   HWP_Info* hwp_info;
+   StridePC_Table_Entry* stride_table;
+   HWP_Type type;
++  uns distance;  // Lab4: per-instance lookahead (in strides)
++  uns degree;    // Lab4: per-instance prefetches issued per access
+ } Pref_StridePC;
+ 
+ typedef struct {
+@@ -67,6 +70,8 @@ void pref_stridepc_dl0_hit(Addr lineAddr, Addr loadPC);
+ void pref_stridepc_ul1_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ void pref_stridepc_umlc_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ void pref_stridepc_umlc_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
++void pref_stridepc_dl0_pref_hit(Addr lineAddr, Addr loadPC);
++void pref_stridepc_umlc_pref_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ 
+ /*************************************************************/
+ /* Internal Function */
+diff --git a/src/prefetcher/pref_stridepc.param.def b/src/prefetcher/pref_stridepc.param.def
+index c50ac15..1d54ed9 100644
+--- a/src/prefetcher/pref_stridepc.param.def
++++ b/src/prefetcher/pref_stridepc.param.def
+@@ -61,3 +61,20 @@ DEF_PARAM(pref_stridepc_useloadaddr       , PREF_STRIDEPC_USELOADADDR     , Flag
+ DEF_PARAM(pref_stridepc_trainnum          , PREF_STRIDEPC_TRAINNUM        , uns    , uns       , 2           ,      ) 
+ 
+ DEF_PARAM(pref_stridepc_startdis          , PREF_STRIDEPC_STARTDIS        , uns    , uns       , 4           ,      ) 
++// Lab4 extensions (defaults keep the original behavior)
++// Keep the prefetch frontier at most <distance> strides ahead of the current access.
++DEF_PARAM(pref_stridepc_cap_lookahead     , PREF_STRIDEPC_CAP_LOOKAHEAD   , Flag   , Flag      , FALSE       ,      ) 
++// Same-line accesses (line stride 0) neither retrain nor prefetch (original: they force a retrain).
++DEF_PARAM(pref_stridepc_ignore_same_line  , PREF_STRIDEPC_IGNORE_SAME_LINE, Flag   , Flag      , FALSE       ,      ) 
++// Bug fix: (uns)startdis * (int)stride is computed unsigned, so for negative strides the first
++// prefetch frontier lands ~4 billion lines away and the entry retrains forever (never prefetches).
++DEF_PARAM(pref_stridepc_fix_neg_stride    , PREF_STRIDEPC_FIX_NEG_STRIDE  , Flag   , Flag      , FALSE       ,      ) 
++// Also train on the first demand hit to a prefetched line (original: those accesses are not seen).
++DEF_PARAM(pref_stridepc_train_on_pref_hit , PREF_STRIDEPC_TRAIN_ON_PREF_HIT, Flag  , Flag      , FALSE       ,      ) 
++// Distance/degree for the instance trained at the MLC (0 = use pref_stridepc_distance/degree).
++DEF_PARAM(pref_stridepc_mlc_distance      , PREF_STRIDEPC_MLC_DISTANCE    , uns    , uns       , 0           ,      ) 
++DEF_PARAM(pref_stridepc_mlc_degree        , PREF_STRIDEPC_MLC_DEGREE      , uns    , uns       , 0           ,      ) 
++// Dual destination: the DCACHE-trained instance also prefetches farther ahead into the MLC.
++DEF_PARAM(pref_stridepc_far_on            , PREF_STRIDEPC_FAR_ON          , Flag   , Flag      , FALSE       ,      ) 
++DEF_PARAM(pref_stridepc_far_distance      , PREF_STRIDEPC_FAR_DISTANCE    , uns    , uns       , 64          ,      ) 
++DEF_PARAM(pref_stridepc_far_degree        , PREF_STRIDEPC_FAR_DEGREE      , uns    , uns       , 4           ,      ) 
+diff --git a/src/prefetcher/pref_table.def b/src/prefetcher/pref_table.def
+index d6573bb..acfd72c 100644
+--- a/src/prefetcher/pref_table.def
++++ b/src/prefetcher/pref_table.def
+@@ -62,8 +62,8 @@ HWP pref_table [] = {
+  
+     { "stridepc",  NULL,   		pref_stridepc_init,   	NULL,
+                   NULL,
+-	     	  pref_stridepc_dl0_miss, pref_stridepc_dl0_hit,	NULL,     
+-	          pref_stridepc_umlc_miss,   pref_stridepc_umlc_hit,   	   	NULL,   		
++	     	  pref_stridepc_dl0_miss, pref_stridepc_dl0_hit,	pref_stridepc_dl0_pref_hit,     
++	          pref_stridepc_umlc_miss,   pref_stridepc_umlc_hit,   	   	pref_stridepc_umlc_pref_hit,   		
+ 		  pref_stridepc_ul1_miss, pref_stridepc_ul1_hit, NULL    , NULL, NULL   }, 
+ 
+     { "phase",  NULL,   		pref_phase_init,   	NULL,
+-- 
+2.43.0
+

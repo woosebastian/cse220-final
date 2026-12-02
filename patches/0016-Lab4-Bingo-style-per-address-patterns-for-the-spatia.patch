@@ -1,0 +1,210 @@
+From 852f6443687fb24ae1a5e1787a71e473de82b06c Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Mon, 30 Nov 2026 02:14:11 +0000
+Subject: [PATCH 16/16] Lab4: Bingo-style per-address patterns for the spatial
+ prefetcher (off by default)
+
+--pref_sms_long_sets N adds a second pattern table indexed and tagged by the
+exact trigger (load PC + line). A trigger first looks for an exact match there,
+then falls back to the (PC, offset) table, so revisited objects get their own
+footprint even when one load walks objects with different layouts. A new exact
+entry starts confirmed if its footprint agrees with the (PC, offset) pattern.
+---
+ src/prefetcher/pref_sms.c         | 111 +++++++++++++++++++++---------
+ src/prefetcher/pref_sms.param.def |   7 ++
+ 2 files changed, 85 insertions(+), 33 deletions(-)
+
+diff --git a/src/prefetcher/pref_sms.c b/src/prefetcher/pref_sms.c
+index 91a7a43..b4a100a 100644
+--- a/src/prefetcher/pref_sms.c
++++ b/src/prefetcher/pref_sms.c
+@@ -20,6 +20,8 @@ typedef struct {
+   Addr region;     /* region number (line index >> log2(region lines)) */
+   uns pht_index;   /* where the footprint will be stored */
+   uns pht_tag;
++  uns long_index;  /* Bingo: (PC, trigger line) table set */
++  uns long_tag;    /* Bingo: (PC, trigger line) tag */
+   uns trig_off;    /* trigger's offset within the region */
+   uns64 footprint; /* lines touched in the region so far */
+   Counter lru;
+@@ -39,7 +41,8 @@ static struct {
+   HWP_Type dest;
+   uns shift; /* log2(region lines) */
+   Sms_Agt_Entry* agt;
+-  Sms_Pht_Entry* pht;
++  Sms_Pht_Entry* pht;   /* (PC, offset) patterns */
++  Sms_Pht_Entry* lpht;  /* Bingo: (PC, trigger line) patterns */
+   Counter clock;
+ } sms;
+ 
+@@ -66,6 +69,8 @@ void pref_sms_init(HWP* hwp) {
+     sms.shift++;
+   sms.agt = (Sms_Agt_Entry*)calloc(PREF_SMS_AGT_N, sizeof(Sms_Agt_Entry));
+   sms.pht = (Sms_Pht_Entry*)calloc(PREF_SMS_PHT_SETS * PREF_SMS_PHT_WAYS, sizeof(Sms_Pht_Entry));
++  sms.lpht = PREF_SMS_LONG_SETS ? (Sms_Pht_Entry*)calloc(PREF_SMS_LONG_SETS * PREF_SMS_LONG_WAYS, sizeof(Sms_Pht_Entry))
++                                : NULL;
+   sms.clock = 0;
+ }
+ 
+@@ -78,48 +83,80 @@ static inline uns sms_popcount(uns64 x) {
+   return n;
+ }
+ 
+-static Sms_Pht_Entry* sms_pht_lookup(uns index, uns tag) {
+-  Sms_Pht_Entry* set = &sms.pht[index * PREF_SMS_PHT_WAYS];
+-  for (uns w = 0; w < PREF_SMS_PHT_WAYS; w++)
++static Sms_Pht_Entry* sms_find(Sms_Pht_Entry* table, uns ways, uns index, uns tag) {
++  Sms_Pht_Entry* set = &table[index * ways];
++  for (uns w = 0; w < ways; w++)
+     if (set[w].valid && set[w].tag == tag)
+       return &set[w];
+   return NULL;
+ }
+ 
+-static void sms_pht_store(uns index, uns tag, uns64 footprint, uns64 trigger_bit) {
+-  Sms_Pht_Entry* e = sms_pht_lookup(index, tag);
+-  if (e && PREF_SMS_CONFIRM) {
+-    // Keep only the lines this key touched in both generations; usable once confirmed.
+-    uns64 common = e->footprint & footprint;
+-    if (sms_popcount(common | trigger_bit) >= PREF_SMS_MIN_LINES) {
+-      e->footprint = PREF_SMS_KEEP_LATEST ? footprint : (common | trigger_bit);
+-      e->confirmed = TRUE;
+-    } else {
+-      e->footprint = footprint;
+-      e->confirmed = FALSE;
+-    }
+-    e->lru = ++sms.clock;
+-    return;
++static Sms_Pht_Entry* sms_victim(Sms_Pht_Entry* table, uns ways, uns index) {
++  Sms_Pht_Entry* set = &table[index * ways];
++  Sms_Pht_Entry* e = &set[0];
++  for (uns w = 0; w < ways; w++) {
++    if (!set[w].valid)
++      return &set[w];
++    if (set[w].lru < e->lru)
++      e = &set[w];
+   }
+-  if (!e) {  // replace an invalid way, else the least recently used
+-    Sms_Pht_Entry* set = &sms.pht[index * PREF_SMS_PHT_WAYS];
+-    e = &set[0];
+-    for (uns w = 0; w < PREF_SMS_PHT_WAYS; w++) {
+-      if (!set[w].valid) {
+-        e = &set[w];
+-        break;
+-      }
+-      if (set[w].lru < e->lru)
+-        e = &set[w];
+-    }
++  return e;
++}
++
++/* Update an entry with a new generation's footprint (confirmation logic). */
++static void sms_update(Sms_Pht_Entry* e, uns64 footprint, uns64 trigger_bit) {
++  uns64 common = e->footprint & footprint;
++  if (!PREF_SMS_CONFIRM || sms_popcount(common | trigger_bit) >= PREF_SMS_MIN_LINES) {
++    e->footprint = (PREF_SMS_KEEP_LATEST || !PREF_SMS_CONFIRM) ? footprint : (common | trigger_bit);
++    e->confirmed = TRUE;
++  } else {
++    e->footprint = footprint;
++    e->confirmed = FALSE;
+   }
++  e->lru = ++sms.clock;
++}
++
++static void sms_insert(Sms_Pht_Entry* e, uns tag, uns64 footprint, Flag confirmed) {
+   e->valid = TRUE;
+-  e->confirmed = !PREF_SMS_CONFIRM;  // with confirmation, a new pattern must repeat first
++  e->confirmed = confirmed;
+   e->tag = tag;
+   e->footprint = footprint;  // the most recent generation's footprint
+   e->lru = ++sms.clock;
+ }
+ 
++/* End of a generation: store its footprint under (PC, offset), and with Bingo under
++   (PC, trigger line) as well. */
++static void sms_store(const Sms_Agt_Entry* a) {
++  uns64 trig = 1ULL << a->trig_off;
++  Sms_Pht_Entry* s = sms_find(sms.pht, PREF_SMS_PHT_WAYS, a->pht_index, a->pht_tag);
++  if (s)
++    sms_update(s, a->footprint, trig);
++  if (sms.lpht) {
++    Sms_Pht_Entry* l = sms_find(sms.lpht, PREF_SMS_LONG_WAYS, a->long_index, a->long_tag);
++    if (l)
++      sms_update(l, a->footprint, trig);
++    else {
++      // A new trigger address starts confirmed if it agrees with its (PC, offset) pattern.
++      Flag ok = !PREF_SMS_CONFIRM ||
++                (s && sms_popcount((s->footprint & a->footprint) | trig) >= PREF_SMS_MIN_LINES);
++      sms_insert(sms_victim(sms.lpht, PREF_SMS_LONG_WAYS, a->long_index), a->long_tag, a->footprint, ok);
++    }
++  }
++  if (!s)  // with confirmation, a new (PC, offset) pattern must repeat before it is used
++    sms_insert(sms_victim(sms.pht, PREF_SMS_PHT_WAYS, a->pht_index), a->pht_tag, a->footprint, !PREF_SMS_CONFIRM);
++}
++
++/* Pattern for a trigger: an exact (PC, line) match first, then (PC, offset). */
++static Sms_Pht_Entry* sms_predict(uns index, uns tag, uns long_index, uns long_tag) {
++  if (sms.lpht) {
++    Sms_Pht_Entry* l = sms_find(sms.lpht, PREF_SMS_LONG_WAYS, long_index, long_tag);
++    if (l && l->confirmed)
++      return l;
++  }
++  Sms_Pht_Entry* s = sms_find(sms.pht, PREF_SMS_PHT_WAYS, index, tag);
++  return (s && s->confirmed) ? s : NULL;
++}
++
+ static void sms_access(Addr lineAddr, Addr loadPC) {
+   if (!sms.on)
+     return;
+@@ -145,22 +182,30 @@ static void sms_access(Addr lineAddr, Addr loadPC) {
+   // Trigger. The region pushed out of the active table ends its generation:
+   // store its footprint if it touched enough lines.
+   if (victim->valid && sms_popcount(victim->footprint) >= PREF_SMS_MIN_LINES)
+-    sms_pht_store(victim->pht_index, victim->pht_tag, victim->footprint, 1ULL << victim->trig_off);
++    sms_store(victim);
+ 
+   uns64 h = sms_mix(((uns64)loadPC << 6) ^ off);
+   uns index = (uns)(h % PREF_SMS_PHT_SETS);
+   uns tag = (uns)((h >> 40) & ((1u << PREF_SMS_PHT_TAG_BITS) - 1));
++  uns long_index = 0, long_tag = 0;
++  if (sms.lpht) {  // long event: the trigger load and its exact line
++    uns64 lh = sms_mix(((uns64)loadPC << 24) ^ (uns64)line);
++    long_index = (uns)(lh % PREF_SMS_LONG_SETS);
++    long_tag = (uns)((lh >> 40) & ((1u << PREF_SMS_LONG_TAG_BITS) - 1));
++  }
+   victim->valid = TRUE;
+   victim->region = region;
+   victim->pht_index = index;
+   victim->pht_tag = tag;
++  victim->long_index = long_index;
++  victim->long_tag = long_tag;
+   victim->trig_off = off;
+   victim->footprint = 1ULL << off;
+   victim->lru = ++sms.clock;
+ 
+   // Predict: prefetch the stored footprint for this (PC, offset), nearest lines first.
+-  Sms_Pht_Entry* p = sms_pht_lookup(index, tag);
+-  if (!p || !p->confirmed)
++  Sms_Pht_Entry* p = sms_predict(index, tag, long_index, long_tag);
++  if (!p)
+     return;
+   p->lru = ++sms.clock;
+   uns64 want = p->footprint & ~(1ULL << off);
+diff --git a/src/prefetcher/pref_sms.param.def b/src/prefetcher/pref_sms.param.def
+index c4ab1e8..c7fa5a4 100644
+--- a/src/prefetcher/pref_sms.param.def
++++ b/src/prefetcher/pref_sms.param.def
+@@ -32,3 +32,10 @@ DEF_PARAM(pref_sms_confirm, PREF_SMS_CONFIRM, Flag, Flag, TRUE, )
+ // With confirmation: 0 = keep only lines common to both generations (more accurate, can only
+ // shrink); 1 = keep the latest footprint once confirmed (can grow back if objects vary).
+ DEF_PARAM(pref_sms_keep_latest, PREF_SMS_KEEP_LATEST, Flag, Flag, TRUE, )
++// Bingo-style lookup (Bakhshalipour et al., HPCA 2019): a second pattern table indexed and
++// tagged by the exact trigger (PC + line). Lookups prefer an exact match there, then fall back
++// to the (PC, offset) table. A new exact entry starts confirmed if it agrees with the
++// (PC, offset) pattern. 0 sets = off.
++DEF_PARAM(pref_sms_long_sets, PREF_SMS_LONG_SETS, uns, uns, 0, )
++DEF_PARAM(pref_sms_long_ways, PREF_SMS_LONG_WAYS, uns, uns, 2, )
++DEF_PARAM(pref_sms_long_tag_bits, PREF_SMS_LONG_TAG_BITS, uns, uns, 12, )
+-- 
+2.43.0
+

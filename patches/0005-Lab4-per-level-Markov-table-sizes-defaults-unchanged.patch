@@ -1,0 +1,122 @@
+From 8ce20462f27ac3b4b9d12f57d2f8ab3a02242e53 Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Wed, 18 Nov 2026 02:28:21 +0000
+Subject: [PATCH 05/16] Lab4: per-level Markov table sizes (defaults unchanged)
+
+The Markov prefetcher sized every instance from pref_markov_num_entries and
+pref_markov_num_next_states. The instance trained at the MLC can now use
+pref_markov_mlc_num_entries / pref_markov_mlc_num_next_states instead
+(0 = use the global values, i.e. the old behavior).
+---
+ src/prefetcher/pref_markov.c         | 27 +++++++++++++++++----------
+ src/prefetcher/pref_markov.h         |  2 ++
+ src/prefetcher/pref_markov.param.def |  3 +++
+ 3 files changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/src/prefetcher/pref_markov.c b/src/prefetcher/pref_markov.c
+index 39a1e44..11eb07f 100644
+--- a/src/prefetcher/pref_markov.c
++++ b/src/prefetcher/pref_markov.c
+@@ -86,8 +86,11 @@ void pref_markov_init(HWP* hwp) {
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC)) {
+     HWP_Type umlc_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
+     markov_prefetchers_array.markov_hwp_core_umlc = (Pref_Markov*)calloc(NUM_CORES, sizeof(Pref_Markov));
+-    for (uns i = 0; i < NUM_CORES; i++)
++    for (uns i = 0; i < NUM_CORES; i++) {
+       markov_prefetchers_array.markov_hwp_core_umlc[i].type = umlc_dest;
++      markov_prefetchers_array.markov_hwp_core_umlc[i].num_entries = PREF_MARKOV_MLC_NUM_ENTRIES;  // 0 = global
++      markov_prefetchers_array.markov_hwp_core_umlc[i].num_next_states = PREF_MARKOV_MLC_NUM_NEXT_STATES;
++    }
+     markov_prefetchers_array.last_miss_addr_core_umlc = malloc(sizeof(Addr) * NUM_CORES);
+     init_markov(hwp, markov_prefetchers_array.markov_hwp_core_umlc, markov_prefetchers_array.last_miss_addr_core_umlc);
+   }
+@@ -108,12 +111,16 @@ void init_markov(HWP* hwp, Pref_Markov* markov_hwp_core, Addr* last_miss_addr_co
+     last_miss_addr_core[proc_id] = 0;
+     markov_hwp = &markov_hwp_core[proc_id];
+     markov_hwp->hwp_info = hwp->hwp_info;
++    if (!markov_hwp->num_entries)
++      markov_hwp->num_entries = PREF_MARKOV_NUM_ENTRIES;
++    if (!markov_hwp->num_next_states)
++      markov_hwp->num_next_states = PREF_MARKOV_NUM_NEXT_STATES;
+ 
+-    markov_hwp->markov_table = (Markov_Table_Entry**)calloc(PREF_MARKOV_NUM_ENTRIES, sizeof(Markov_Table_Entry*));
+-    for (ii = 0; ii < PREF_MARKOV_NUM_ENTRIES; ii++) {
++    markov_hwp->markov_table = (Markov_Table_Entry**)calloc(markov_hwp->num_entries, sizeof(Markov_Table_Entry*));
++    for (ii = 0; ii < markov_hwp->num_entries; ii++) {
+       markov_hwp->markov_table[ii] =
+-          (Markov_Table_Entry*)calloc(PREF_MARKOV_NUM_NEXT_STATES, sizeof(Markov_Table_Entry));
+-      for (jj = 0; jj < PREF_MARKOV_NUM_NEXT_STATES; jj++) {
++          (Markov_Table_Entry*)calloc(markov_hwp->num_next_states, sizeof(Markov_Table_Entry));
++      for (jj = 0; jj < markov_hwp->num_next_states; jj++) {
+         markov_hwp->markov_table[ii][jj].valid = 0;
+         markov_hwp->markov_table[ii][jj].next_addr = 0;
+         markov_hwp->markov_table[ii][jj].tag = 0;
+@@ -175,7 +182,7 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+                               Flag true_miss) {
+   unsigned ii = 0;
+   Addr last_miss_addr = last_miss_addr_core[proc_id];
+-  unsigned table_index = (last_miss_addr >> LOG2(L1_LINE_SIZE)) % PREF_MARKOV_NUM_ENTRIES;
++  unsigned table_index = (last_miss_addr >> LOG2(L1_LINE_SIZE)) % markov_hwp->num_entries;
+   Flag new_entry = 0;
+   Markov_Table_Entry temp = {0};
+ 
+@@ -184,7 +191,7 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+     return;
+   }
+ 
+-  for (ii = 0; ii < PREF_MARKOV_NUM_NEXT_STATES; ii++) {
++  for (ii = 0; ii < markov_hwp->num_next_states; ii++) {
+     if (markov_hwp->markov_table[table_index][ii].valid) {
+       if ((markov_hwp->markov_table[table_index][ii].next_addr == current_addr) &&
+           (markov_hwp->markov_table[table_index][ii].tag == last_miss_addr)) {
+@@ -201,7 +208,7 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+     }
+   }
+ 
+-  if (ii == PREF_MARKOV_NUM_NEXT_STATES) {
++  if (ii == markov_hwp->num_next_states) {
+     new_entry = 1;
+     ii--;
+   }
+@@ -241,9 +248,9 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+ 
+ void pref_markov_send_prefetches(Pref_Markov* markov_hwp, uns8 proc_id, Addr miss_lineAddr) {
+   unsigned ii = 0;
+-  unsigned table_index = (miss_lineAddr >> LOG2(L1_LINE_SIZE)) % PREF_MARKOV_NUM_ENTRIES;
++  unsigned table_index = (miss_lineAddr >> LOG2(L1_LINE_SIZE)) % markov_hwp->num_entries;
+ 
+-  for (ii = 0; ii < PREF_MARKOV_NUM_NEXT_STATES; ii++) {
++  for (ii = 0; ii < markov_hwp->num_next_states; ii++) {
+     if (markov_hwp->markov_table[table_index][ii].valid) {
+       if ((markov_hwp->markov_table[table_index][ii].tag == miss_lineAddr) &&
+           (markov_hwp->markov_table[table_index][ii].count > PREF_MARKOV_SEND_THRESHOLD)) {
+diff --git a/src/prefetcher/pref_markov.h b/src/prefetcher/pref_markov.h
+index 5914dc4..58f2b48 100644
+--- a/src/prefetcher/pref_markov.h
++++ b/src/prefetcher/pref_markov.h
+@@ -41,6 +41,8 @@ typedef struct Pref_Markov_Struct {
+   HWP_Info* hwp_info;
+   Markov_Table_Entry** markov_table;
+   HWP_Type type;
++  uns num_entries;      // Lab4: per-instance table size (sets)
++  uns num_next_states;  // Lab4: per-instance successors per set
+ } Pref_Markov;
+ 
+ typedef struct {
+diff --git a/src/prefetcher/pref_markov.param.def b/src/prefetcher/pref_markov.param.def
+index 75c2ae7..535b263 100644
+--- a/src/prefetcher/pref_markov.param.def
++++ b/src/prefetcher/pref_markov.param.def
+@@ -52,6 +52,9 @@
+ DEF_PARAM(debug_pref_markov               , DEBUG_PREF_MARKOV               , Flag    , Flag      , FALSE       ,      )
+ DEF_PARAM(pref_markov_num_entries         , PREF_MARKOV_NUM_ENTRIES         , uns     , uns       , 65536       ,      )
+ DEF_PARAM(pref_markov_num_next_states     , PREF_MARKOV_NUM_NEXT_STATES     , uns     , uns       , 8           ,      )
++// Lab4: table size for the instance trained at the MLC (0 = use pref_markov_num_entries/next_states)
++DEF_PARAM(pref_markov_mlc_num_entries     , PREF_MARKOV_MLC_NUM_ENTRIES     , uns     , uns       , 0           ,      )
++DEF_PARAM(pref_markov_mlc_num_next_states , PREF_MARKOV_MLC_NUM_NEXT_STATES , uns     , uns       , 0           ,      )
+ DEF_PARAM(pref_markov_send_on_pref_hit    , PREF_MARKOV_SEND_ON_PREF_HIT    , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_update_on_pref_hit  , PREF_MARKOV_UPDATE_ON_PREF_HIT  , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_table_update_policy , PREF_MARKOV_TABLE_UPDATE_POLICY , uns8    , uns8      , 0           ,      ) // 0=LRU, 1=LFU
+-- 
+2.43.0
+

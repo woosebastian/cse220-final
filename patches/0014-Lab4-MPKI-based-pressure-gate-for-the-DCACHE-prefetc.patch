@@ -1,0 +1,79 @@
+From 2c567025408a0899d72bc5f9e81d028ecb16105f Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Sun, 29 Nov 2026 19:07:19 +0000
+Subject: [PATCH 14/16] Lab4: MPKI-based pressure gate for the DCACHE prefetch
+ filter
+
+--pref_ppf_gate_mpki N enforces the filter only while DCACHE demand misses
+per 1000 retired instructions (over the last pref_ppf_gate_window accesses)
+are at least N. Takes precedence over pref_ppf_gate_permille; 0 = off.
+---
+ src/prefetcher/pref.param.def |  3 +++
+ src/prefetcher/pref_ppf.c     | 15 ++++++++++++---
+ 2 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/prefetcher/pref.param.def b/src/prefetcher/pref.param.def
+index 4d0f640..007f745 100644
+--- a/src/prefetcher/pref.param.def
++++ b/src/prefetcher/pref.param.def
+@@ -189,6 +189,9 @@ DEF_PARAM( pref_ppf_types                      , PREF_PPF_TYPES
+ // While not enforced, every prefetch is admitted but the filter keeps training.
+ DEF_PARAM(pref_ppf_gate_permille, PREF_PPF_GATE_PERMILLE, uns, uns, 0, )
+ DEF_PARAM(pref_ppf_gate_window, PREF_PPF_GATE_WINDOW, uns, uns, 16384, )
++// Lab4: alternative gate on DCACHE demand misses per 1000 retired instructions (0 = off).
++// Takes precedence over pref_ppf_gate_permille when set.
++DEF_PARAM(pref_ppf_gate_mpki, PREF_PPF_GATE_MPKI, uns, uns, 0, )
+ DEF_PARAM(udp_weight_useful, UDP_WEIGHT_USEFUL, uns, uns, 4, )
+ DEF_PARAM(udp_weight_unuseful, UDP_WEIGHT_UNUSEFUL, uns, uns, 1, )
+ DEF_PARAM(udp_weight_positive_saturation, UDP_WEIGHT_POSITIVE_SATURATION, uns, uns, 2147483647, )
+diff --git a/src/prefetcher/pref_ppf.c b/src/prefetcher/pref_ppf.c
+index 1306446..1096d9f 100644
+--- a/src/prefetcher/pref_ppf.c
++++ b/src/prefetcher/pref_ppf.c
+@@ -8,6 +8,7 @@
+ #include "globals/global_defs.h"
+ #include "globals/global_types.h"
+ #include "globals/utils.h"
++#include "globals/global_vars.h"
+ 
+ #include "memory/memory.param.h"
+ #include "prefetcher/pref.param.h"
+@@ -31,6 +32,7 @@ static Ppf_Entry* ppf_rt;  /* dropped or demoted prefetches */
+ static uns ppf_wn, ppf_pn, ppf_rn;
+ static Addr ppf_trig_pc, ppf_trig_line;
+ static Counter ppf_win_access, ppf_win_miss;  /* pressure gate: current window */
++static Counter ppf_win_inst_start;             /* retired instructions at window start */
+ static Flag ppf_enforce;                       /* filter currently enforced */
+ 
+ static inline uns64 ppf_mix(uns64 x) {
+@@ -52,17 +54,24 @@ void ppf_init(void) {
+   ppf_pt = (Ppf_Entry*)calloc(ppf_pn, sizeof(Ppf_Entry));
+   ppf_rt = (Ppf_Entry*)calloc(ppf_rn, sizeof(Ppf_Entry));
+   ppf_win_access = ppf_win_miss = 0;
+-  ppf_enforce = (PREF_PPF_GATE_PERMILLE == 0);  // gated: start off until pressure is seen
++  ppf_win_inst_start = 0;
++  ppf_enforce = (PREF_PPF_GATE_PERMILLE == 0 && PREF_PPF_GATE_MPKI == 0);  // gated: start off
+ }
+ 
+ void ppf_on_access(Flag miss) {
+-  if (!PREF_PPF_ON || !PREF_PPF_GATE_PERMILLE)
++  if (!PREF_PPF_ON || (!PREF_PPF_GATE_PERMILLE && !PREF_PPF_GATE_MPKI))
+     return;
+   ppf_win_access++;
+   if (miss)
+     ppf_win_miss++;
+   if (ppf_win_access >= PREF_PPF_GATE_WINDOW) {
+-    ppf_enforce = (ppf_win_miss * 1000 >= (Counter)PREF_PPF_GATE_PERMILLE * ppf_win_access);
++    if (PREF_PPF_GATE_MPKI) {  // demand misses per 1000 retired instructions
++      Counter insts = inst_count[0] - ppf_win_inst_start;
++      ppf_enforce = insts > 0 && (ppf_win_miss * 1000 >= (Counter)PREF_PPF_GATE_MPKI * insts);
++      ppf_win_inst_start = inst_count[0];
++    } else {  // demand misses per 1000 DCACHE accesses
++      ppf_enforce = (ppf_win_miss * 1000 >= (Counter)PREF_PPF_GATE_PERMILLE * ppf_win_access);
++    }
+     ppf_win_access = ppf_win_miss = 0;
+   }
+ }
+-- 
+2.43.0
+

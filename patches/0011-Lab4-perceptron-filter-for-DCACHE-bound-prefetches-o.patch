@@ -1,0 +1,319 @@
+From 325e673a9cacd23ab380c355b257851688d2324a Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Sun, 29 Nov 2026 06:24:46 +0000
+Subject: [PATCH 11/16] Lab4: perceptron filter for DCACHE-bound prefetches
+ (off by default)
+
+pref_ppf.c scores every prefetch headed to the DCACHE (from any prefetcher)
+with six hashed features: triggering load PC, PC x prefetcher, distance x
+prefetcher, PC x distance, position in page x prefetcher, target line. Scores
+>= tau_hi are admitted; with demote on, scores in [tau_lo, tau_hi) go to the MLC;
+the rest are dropped. Weights (5-bit) train on demand hits to admitted lines
+(useful), unused evictions (useless) and demand misses to turned-away lines.
+Only DCACHE-bound prefetches pass through it, so the LLC prefetcher used by
+the golden_cove baseline is unaffected. Enable with --pref_ppf_on 1.
+---
+ src/prefetcher/pref.param.def |  10 +++
+ src/prefetcher/pref_common.c  |  22 +++++
+ src/prefetcher/pref_ppf.c     | 160 ++++++++++++++++++++++++++++++++++
+ src/prefetcher/pref_ppf.h     |  25 ++++++
+ 4 files changed, 217 insertions(+)
+ create mode 100644 src/prefetcher/pref_ppf.c
+ create mode 100644 src/prefetcher/pref_ppf.h
+
+diff --git a/src/prefetcher/pref.param.def b/src/prefetcher/pref.param.def
+index d145ac0..dd1aa9f 100644
+--- a/src/prefetcher/pref.param.def
++++ b/src/prefetcher/pref.param.def
+@@ -172,6 +172,16 @@ DEF_PARAM(utility_ratio_threshold, UTILITY_RATIO_THRESHOLD, float, float, 0.58,
+ DEF_PARAM(timeliness_ratio_threshold, TIMELINESS_RATIO_THRESHOLD, float, float, 0.82, )
+ DEF_PARAM(fdip_pref_no_latency, FDIP_PREF_NO_LATENCY, Flag, Flag, FALSE, )
+ DEF_PARAM(udp_useful_threshold, UDP_USEFUL_THRESHOLD, int, int, 0, )
++// Lab4: perceptron filter for DCACHE-bound prefetches (pref_ppf.c). Scores >= tau_hi go to the
++// DCACHE; with demote on, scores in [tau_lo, tau_hi) go to the MLC instead; the rest are dropped.
++DEF_PARAM(pref_ppf_on, PREF_PPF_ON, Flag, Flag, FALSE, )
++DEF_PARAM(pref_ppf_tau_hi, PREF_PPF_TAU_HI, int, int, 0, )
++DEF_PARAM(pref_ppf_tau_lo, PREF_PPF_TAU_LO, int, int, -16, )
++DEF_PARAM(pref_ppf_demote, PREF_PPF_DEMOTE, Flag, Flag, FALSE, )
++DEF_PARAM(pref_ppf_theta, PREF_PPF_THETA, uns, uns, 12, )
++DEF_PARAM(pref_ppf_weights_n, PREF_PPF_WEIGHTS_N, uns, uns, 1024, )
++DEF_PARAM(pref_ppf_ptable_n, PREF_PPF_PTABLE_N, uns, uns, 512, )
++DEF_PARAM(pref_ppf_rtable_n, PREF_PPF_RTABLE_N, uns, uns, 256, )
+ DEF_PARAM(udp_weight_useful, UDP_WEIGHT_USEFUL, uns, uns, 4, )
+ DEF_PARAM(udp_weight_unuseful, UDP_WEIGHT_UNUSEFUL, uns, uns, 1, )
+ DEF_PARAM(udp_weight_positive_saturation, UDP_WEIGHT_POSITIVE_SATURATION, uns, uns, 2147483647, )
+diff --git a/src/prefetcher/pref_common.c b/src/prefetcher/pref_common.c
+index cdc0c51..7301510 100644
+--- a/src/prefetcher/pref_common.c
++++ b/src/prefetcher/pref_common.c
+@@ -27,6 +27,7 @@
+  **mess* with
+  ***************************************************************************************/
+ 
++#include "prefetcher/pref_ppf.h"
+ #include <math.h>
+ #include <strings.h>
+ 
+@@ -231,6 +232,7 @@ void pref_init(void) {
+   }
+ 
+   pref.phase = 0;
++  ppf_init();  // Lab4
+ }
+ 
+ void pref_per_core_done(uns proc_id) {
+@@ -270,6 +272,10 @@ void pref_dl0_miss(Addr line_addr, Addr load_PC) {
+   int ii;
+   if (!PREF_FRAMEWORK_ON)
+     return;
++  if (PREF_PPF_ON) {  // Lab4: learn from misses on rejected lines; remember the trigger
++    ppf_on_demand_miss(line_addr);
++    ppf_set_trigger(load_PC, line_addr);
++  }
+   if (PREF_DL0_MISS_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_miss_func &&
+@@ -285,6 +291,8 @@ void pref_dl0_hit(Addr line_addr, Addr load_PC) {
+   int ii;
+   if (!PREF_FRAMEWORK_ON)
+     return;
++  if (PREF_PPF_ON)
++    ppf_set_trigger(load_PC, line_addr);  // Lab4
+   if (PREF_DL0_HIT_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_hit_func &&
+@@ -304,6 +312,11 @@ void pref_dl0_pref_hit(uns8 proc_id, Addr line_addr, Addr load_PC, uns8 prefetch
+ 
+   pref_table[prefetcher_id].hwp_info->curr_useful_core[proc_id]++;
+ 
++  if (PREF_PPF_ON) {  // Lab4: an admitted prefetch was useful; remember the trigger
++    ppf_on_pref_hit(line_addr);
++    ppf_set_trigger(load_PC, line_addr);
++  }
++
+   if (PREF_DL0_HIT_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_pref_hit &&
+@@ -655,6 +668,13 @@ Flag pref_addto_dest_req_queue_set(uns8 proc_id, HWP_Type dest, Addr line_index,
+   pref_feed_back_info_update(prefetcher_id);
+   switch (dest) {
+     case PREF_TO_DCACHE:
++      if (PREF_PPF_ON) {  // Lab4: filter every DCACHE-bound prefetch
++        Ppf_Decision d = ppf_filter(line_index, prefetcher_id);
++        if (d == PPF_DROP)
++          return TRUE;  // report success so the prefetcher moves on instead of stalling
++        if (d == PPF_DEMOTE)
++          return pref_addto_umlc_req_queue(proc_id, line_index, prefetcher_id);
++      }
+       return pref_addto_dl0req_queue(proc_id, line_index, prefetcher_id);
+     case PREF_TO_UMLC:
+       return pref_addto_umlc_req_queue(proc_id, line_index, prefetcher_id);
+@@ -870,6 +890,8 @@ inline void pref_evictline_used(uns8 proc_id, Addr addr, Addr loadPC, uns32 glob
+ inline void pref_evictline_notused(uns8 proc_id, Addr addr, Addr loadPC, uns32 global_hist, uns8 prefetcher_id) {
+   if (!PREF_FRAMEWORK_ON)
+     return;
++  if (PREF_PPF_ON)
++    ppf_on_evict_unused(addr);  // Lab4: an admitted prefetch was never used
+   STAT_EVENT(proc_id, PREF_UNUSED_EVICT);
+   if (prefetcher_id)
+     pref_table[prefetcher_id].hwp_info->curr_unused_core[proc_id]++;
+diff --git a/src/prefetcher/pref_ppf.c b/src/prefetcher/pref_ppf.c
+new file mode 100644
+index 0000000..a45150d
+--- /dev/null
++++ b/src/prefetcher/pref_ppf.c
+@@ -0,0 +1,160 @@
++/* pref_ppf: see pref_ppf.h */
++
++#include "prefetcher/pref_ppf.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "globals/global_defs.h"
++#include "globals/global_types.h"
++#include "globals/utils.h"
++
++#include "memory/memory.param.h"
++#include "prefetcher/pref.param.h"
++
++#define PPF_NFEAT 6
++#define PPF_WMAX 15  /* 5-bit signed weights */
++#define PPF_WMIN (-16)
++
++typedef struct {
++  Flag valid;
++  Flag used;
++  uns16 tag;              /* 16-bit partial tag of the target line */
++  Addr line;              /* (debug only) */
++  uns16 idx[PPF_NFEAT];   /* weight indices used for this decision */
++  int sum;                /* score at decision time */
++} Ppf_Entry;
++
++static int8* ppf_w;        /* PPF_NFEAT x weights_n */
++static Ppf_Entry* ppf_pt;  /* admitted prefetches, waiting for an outcome */
++static Ppf_Entry* ppf_rt;  /* dropped or demoted prefetches */
++static uns ppf_wn, ppf_pn, ppf_rn;
++static Addr ppf_trig_pc, ppf_trig_line;
++
++static inline uns64 ppf_mix(uns64 x) {
++  x ^= x >> 33;
++  x *= 0xff51afd7ed558ccdULL;
++  x ^= x >> 33;
++  x *= 0xc4ceb9fe1a85ec53ULL;
++  x ^= x >> 33;
++  return x;
++}
++
++void ppf_init(void) {
++  if (!PREF_PPF_ON)
++    return;
++  ppf_wn = PREF_PPF_WEIGHTS_N;
++  ppf_pn = PREF_PPF_PTABLE_N;
++  ppf_rn = PREF_PPF_RTABLE_N;
++  ppf_w = (int8*)calloc(PPF_NFEAT * ppf_wn, sizeof(int8));
++  ppf_pt = (Ppf_Entry*)calloc(ppf_pn, sizeof(Ppf_Entry));
++  ppf_rt = (Ppf_Entry*)calloc(ppf_rn, sizeof(Ppf_Entry));
++}
++
++void ppf_set_trigger(Addr load_PC, Addr line_addr) {
++  ppf_trig_pc = load_PC;
++  ppf_trig_line = line_addr >> LOG2(DCACHE_LINE_SIZE);
++}
++
++static void ppf_features(Addr line_index, uns8 pid, uns16* idx) {
++  int64 delta = (int64)line_index - (int64)ppf_trig_line;
++  int64 d = delta > 63 ? 63 : (delta < -64 ? -64 : delta);  // 7-bit signed distance bucket
++  uns64 db = (uns64)(d & 0x7f);
++  uns64 pc = (uns64)ppf_trig_pc;
++  uns64 f[PPF_NFEAT] = {
++      pc,                                         // which load triggered it
++      pc ^ ((uns64)pid << 52),                    // that load, per prefetcher
++      db | ((uns64)pid << 8),                     // distance ahead, per prefetcher
++      pc ^ (db << 56),                            // that load, per distance
++      ((uns64)(line_index & 63)) | ((uns64)pid << 8),  // line's position in its 4KB page
++      (uns64)line_index,                          // the target line itself
++  };
++  for (uns i = 0; i < PPF_NFEAT; i++)
++    idx[i] = (uns16)(ppf_mix(f[i] + 0x9E3779B97F4A7C15ULL * (i + 1)) % ppf_wn);
++}
++
++static int ppf_score(const uns16* idx) {
++  int s = 0;
++  for (uns i = 0; i < PPF_NFEAT; i++)
++    s += ppf_w[i * ppf_wn + idx[i]];
++  return s;
++}
++
++/* Perceptron update with a margin: train while the outcome disagrees with the score
++   or the score is not yet confidently past +/- theta. y = +1 useful, -1 useless. */
++static void ppf_train(const uns16* idx, int sum, int y) {
++  int theta = (int)PREF_PPF_THETA;
++  if ((y > 0 && sum >= theta) || (y < 0 && sum <= -theta))
++    return;
++  for (uns i = 0; i < PPF_NFEAT; i++) {
++    int8* w = &ppf_w[i * ppf_wn + idx[i]];
++    int v = *w + y;
++    *w = (int8)(v > PPF_WMAX ? PPF_WMAX : (v < PPF_WMIN ? PPF_WMIN : v));
++  }
++}
++
++static inline uns ppf_slot(Addr line_index, uns n) {
++  return (uns)(ppf_mix((uns64)line_index) % n);
++}
++static inline uns16 ppf_tag(Addr line_index) {
++  return (uns16)(ppf_mix((uns64)line_index) >> 48);
++}
++
++static void ppf_record(Ppf_Entry* table, uns n, Addr line_index, const uns16* idx, int sum) {
++  Ppf_Entry* e = &table[ppf_slot(line_index, n)];
++  e->valid = TRUE;
++  e->used = FALSE;
++  e->tag = ppf_tag(line_index);
++  e->line = line_index;
++  memcpy(e->idx, idx, sizeof(e->idx));
++  e->sum = sum;
++}
++
++static Ppf_Entry* ppf_lookup(Ppf_Entry* table, uns n, Addr line_index) {
++  Ppf_Entry* e = &table[ppf_slot(line_index, n)];
++  return (e->valid && e->tag == ppf_tag(line_index)) ? e : NULL;
++}
++
++Ppf_Decision ppf_filter(Addr line_index, uns8 prefetcher_id) {
++  if (!PREF_PPF_ON)
++    return PPF_ADMIT;
++  uns16 idx[PPF_NFEAT];
++  ppf_features(line_index, prefetcher_id, idx);
++  int sum = ppf_score(idx);
++  if (sum >= PREF_PPF_TAU_HI) {
++    ppf_record(ppf_pt, ppf_pn, line_index, idx, sum);
++    return PPF_ADMIT;
++  }
++  ppf_record(ppf_rt, ppf_rn, line_index, idx, sum);
++  return (PREF_PPF_DEMOTE && sum >= PREF_PPF_TAU_LO) ? PPF_DEMOTE : PPF_DROP;
++}
++
++void ppf_on_pref_hit(Addr line_addr) {
++  if (!PREF_PPF_ON)
++    return;
++  Ppf_Entry* e = ppf_lookup(ppf_pt, ppf_pn, line_addr >> LOG2(DCACHE_LINE_SIZE));
++  if (e && !e->used) {
++    ppf_train(e->idx, e->sum, +1);
++    e->used = TRUE;
++  }
++}
++
++void ppf_on_evict_unused(Addr line_addr) {
++  if (!PREF_PPF_ON)
++    return;
++  Ppf_Entry* e = ppf_lookup(ppf_pt, ppf_pn, line_addr >> LOG2(DCACHE_LINE_SIZE));
++  if (e && !e->used) {
++    ppf_train(e->idx, e->sum, -1);
++    e->valid = FALSE;
++  }
++}
++
++void ppf_on_demand_miss(Addr line_addr) {
++  if (!PREF_PPF_ON)
++    return;
++  Ppf_Entry* e = ppf_lookup(ppf_rt, ppf_rn, line_addr >> LOG2(DCACHE_LINE_SIZE));
++  if (e) {  // the filter turned this line away, and the program needed it
++    ppf_train(e->idx, e->sum, +1);
++    e->valid = FALSE;
++  }
++}
+diff --git a/src/prefetcher/pref_ppf.h b/src/prefetcher/pref_ppf.h
+new file mode 100644
+index 0000000..8459f0e
+--- /dev/null
++++ b/src/prefetcher/pref_ppf.h
+@@ -0,0 +1,25 @@
++/* pref_ppf: perceptron filter for prefetches headed to the DCACHE (Lab4).
++ *
++ * Every DCACHE-bound prefetch, from any prefetcher, is scored by summing small
++ * signed weights selected by a few features (triggering load PC, prefetcher,
++ * distance from the trigger, position in the page, target line). High scores are
++ * admitted to the DCACHE, middle scores can be demoted to the MLC, low scores are
++ * dropped. Weights train on outcomes: a demand hit on an admitted prefetch is
++ * useful, an unused eviction is useless, and a demand miss on a line the filter
++ * turned away means it should have been admitted.
++ */
++#ifndef __PREF_PPF_H__
++#define __PREF_PPF_H__
++
++#include "globals/global_types.h"
++
++typedef enum { PPF_DROP = 0, PPF_DEMOTE = 1, PPF_ADMIT = 2 } Ppf_Decision;
++
++void ppf_init(void);
++void ppf_set_trigger(Addr load_PC, Addr line_addr);
++Ppf_Decision ppf_filter(Addr line_index, uns8 prefetcher_id);
++void ppf_on_pref_hit(Addr line_addr);     /* first demand hit on a prefetched DCACHE line */
++void ppf_on_evict_unused(Addr line_addr); /* a prefetched line evicted without being used */
++void ppf_on_demand_miss(Addr line_addr);  /* a demand DCACHE miss */
++
++#endif /* #ifndef __PREF_PPF_H__ */
+-- 
+2.43.0
+

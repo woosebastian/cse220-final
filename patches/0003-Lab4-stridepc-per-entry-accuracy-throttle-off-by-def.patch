@@ -1,0 +1,144 @@
+From 7205526fccd83a951c28c73e5e6852e1cf27fbfe Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Tue, 17 Nov 2026 04:15:05 +0000
+Subject: [PATCH 03/16] Lab4: stridepc per-entry accuracy throttle (off by
+ default)
+
+Each entry counts its issued prefetches and the demand hits on lines it
+prefetched. Every pref_stridepc_acc_window prefetches it measures accuracy
+(excluding prefetches not yet reachable): below acc_low_pct it drops to degree 1
+and distance acc_low_dist; at or above acc_high_pct it may use acc_high_degree.
+Enable with --pref_stridepc_acc_throttle 1.
+---
+ src/prefetcher/pref_stridepc.c         | 52 ++++++++++++++++++++++++--
+ src/prefetcher/pref_stridepc.h         |  3 ++
+ src/prefetcher/pref_stridepc.param.def |  9 +++++
+ 3 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/src/prefetcher/pref_stridepc.c b/src/prefetcher/pref_stridepc.c
+index 719d6fe..eb9a90b 100644
+--- a/src/prefetcher/pref_stridepc.c
++++ b/src/prefetcher/pref_stridepc.c
+@@ -148,14 +148,22 @@ void pref_stridepc_dl0_miss(Addr lineAddr, Addr loadPC) {
+ /* Lab4: first demand hit to a line this prefetcher brought in. Without this hook the
+    load's accesses to prefetched lines are invisible, so once prefetching works the
+    entry stops advancing until the next miss. */
++static Flag stridepc_in_pref_hit = FALSE;  // Lab4: current training call is a prefetch hit
++
+ void pref_stridepc_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
+-  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT)
++  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT) {
++    stridepc_in_pref_hit = TRUE;
+     pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_dcache[0], 0, lineAddr, loadPC, TRUE);
++    stridepc_in_pref_hit = FALSE;
++  }
+ }
+ 
+ void pref_stridepc_umlc_pref_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
+-  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT)
++  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT) {
++    stridepc_in_pref_hit = TRUE;
+     pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_umlc[proc_id], proc_id, lineAddr, loadPC, TRUE);
++    stridepc_in_pref_hit = FALSE;
++  }
+ }
+ 
+ /* Lab4: how many strides the frontier is ahead of the current access (both directions). */
+@@ -199,6 +207,10 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+     stridepc_hwp->stride_table[idx].stride = 0;
+     stridepc_hwp->stride_table[idx].train_num = 0;
+     stridepc_hwp->stride_table[idx].pref_sent = 0;
++    // Lab4: accuracy state belongs to the load (PC), so it survives retraining
++    stridepc_hwp->stride_table[idx].acc_issued = 0;
++    stridepc_hwp->stride_table[idx].acc_useful = 0;
++    stridepc_hwp->stride_table[idx].acc_state = 0;
+     stridepc_hwp->stride_table[idx].last_addr = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+     stridepc_hwp->stride_table[idx].load_addr = loadPC;
+     stridepc_hwp->stride_table[idx].last_access = cycle_count;
+@@ -256,10 +268,25 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+         entry->dist = MIN2(entry->dist + PREF_STRIDEPC_DIST_STEP, PREF_STRIDEPC_MAX_DISTANCE);
+       }
+       uns lookahead = PREF_STRIDEPC_ADAPTIVE_DIST ? entry->dist : stridepc_hwp->distance;
++      uns degree = stridepc_hwp->degree;
++
++      // Lab4 accuracy throttle. A prefetch hit on a line at or past this entry's first
++      // prefetched line counts as one of its useful prefetches.
++      if (PREF_STRIDEPC_ACC_THROTTLE) {
++        if (stridepc_in_pref_hit &&
++            stridepc_strides_ahead(curr_idx, entry->pref_first_index, entry->stride) >= 0)
++          entry->acc_useful++;
++        if (entry->acc_state == 1) {  // inaccurate: one prefetch at a time, close ahead
++          degree = 1;
++          lookahead = MIN2(lookahead, PREF_STRIDEPC_ACC_LOW_DIST);
++        } else if (entry->acc_state == 2 && PREF_STRIDEPC_ACC_HIGH_DEGREE) {
++          degree = PREF_STRIDEPC_ACC_HIGH_DEGREE;  // accurate: allowed to be more aggressive
++        }
++      }
+       // Lab4: with the cap, "distance" bounds how far the frontier runs ahead of the
+       // current access. Without it (original), a load that touches the same line many
+       // times advances the frontier on every touch, so it can run arbitrarily far ahead.
+-      for (ii = 0; (ii < (int)stridepc_hwp->degree &&
++      for (ii = 0; (ii < (int)degree &&
+                     (PREF_STRIDEPC_CAP_LOOKAHEAD
+                          ? stridepc_strides_ahead(entry->pref_last_index, curr_idx, entry->stride) <
+                                (int64)lookahead
+@@ -277,6 +304,25 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+ 
+         // q is full
+         entry->pref_last_index = pref_index;
++        entry->acc_issued++;
++      }
++
++      // Lab4: evaluate accuracy once per window. Prefetches between the current access and the
++      // frontier cannot have been used yet, so they are excluded from the denominator.
++      if (PREF_STRIDEPC_ACC_THROTTLE && entry->acc_issued >= PREF_STRIDEPC_ACC_WINDOW) {
++        int64 pending = stridepc_strides_ahead(entry->pref_last_index, curr_idx, entry->stride);
++        int64 resolved = (int64)entry->acc_issued - MAX2(pending, (int64)0);
++        if (resolved >= (int64)PREF_STRIDEPC_ACC_WINDOW / 2) {
++          uns pct = (uns)(100 * (int64)entry->acc_useful / resolved);
++          if (pct < PREF_STRIDEPC_ACC_LOW_PCT)
++            entry->acc_state = 1;
++          else if (pct >= PREF_STRIDEPC_ACC_HIGH_PCT)
++            entry->acc_state = 2;
++          else
++            entry->acc_state = 0;
++          entry->acc_issued = MAX2(pending, (int64)0);  // keep the not-yet-resolved ones
++          entry->acc_useful = 0;
++        }
+       }
+ 
+       // Lab4: dual destination. The DCACHE-trained instance also runs a second,
+diff --git a/src/prefetcher/pref_stridepc.h b/src/prefetcher/pref_stridepc.h
+index f95c17f..562fcb0 100644
+--- a/src/prefetcher/pref_stridepc.h
++++ b/src/prefetcher/pref_stridepc.h
+@@ -41,6 +41,9 @@ typedef struct StridePC_Table_Entry_Struct {
+   Addr far_last_index;  // Lab4: frontier of the far (MLC-destined) prefetches
+   Addr pref_first_index;  // Lab4: first line this entry actually prefetched
+   uns dist;               // Lab4: per-entry lookahead for adaptive distance
++  uns acc_issued;         // Lab4: prefetches issued in the current accuracy window
++  uns acc_useful;         // Lab4: demand hits on this entry's prefetched lines
++  uns acc_state;          // Lab4: 0 = normal, 1 = throttled (inaccurate), 2 = accurate
+   int stride;
+ 
+   Counter train_num;
+diff --git a/src/prefetcher/pref_stridepc.param.def b/src/prefetcher/pref_stridepc.param.def
+index 3f2964f..5cc4813 100644
+--- a/src/prefetcher/pref_stridepc.param.def
++++ b/src/prefetcher/pref_stridepc.param.def
+@@ -84,3 +84,12 @@ DEF_PARAM(pref_stridepc_far_degree        , PREF_STRIDEPC_FAR_DEGREE      , uns
+ DEF_PARAM(pref_stridepc_adaptive_dist     , PREF_STRIDEPC_ADAPTIVE_DIST   , Flag   , Flag      , FALSE       ,      ) 
+ DEF_PARAM(pref_stridepc_max_distance      , PREF_STRIDEPC_MAX_DISTANCE    , uns    , uns       , 64          ,      ) 
+ DEF_PARAM(pref_stridepc_dist_step         , PREF_STRIDEPC_DIST_STEP       , uns    , uns       , 4           ,      ) 
++// Per-entry accuracy throttle: every acc_window issued prefetches, an entry whose measured
++// accuracy is below acc_low_pct drops to degree 1 / distance acc_low_dist; at or above
++// acc_high_pct it uses acc_high_degree (0 = normal degree).
++DEF_PARAM(pref_stridepc_acc_throttle      , PREF_STRIDEPC_ACC_THROTTLE    , Flag   , Flag      , FALSE       ,      ) 
++DEF_PARAM(pref_stridepc_acc_window        , PREF_STRIDEPC_ACC_WINDOW      , uns    , uns       , 64          ,      ) 
++DEF_PARAM(pref_stridepc_acc_low_pct       , PREF_STRIDEPC_ACC_LOW_PCT     , uns    , uns       , 25          ,      ) 
++DEF_PARAM(pref_stridepc_acc_high_pct      , PREF_STRIDEPC_ACC_HIGH_PCT    , uns    , uns       , 50          ,      ) 
++DEF_PARAM(pref_stridepc_acc_low_dist      , PREF_STRIDEPC_ACC_LOW_DIST    , uns    , uns       , 4           ,      ) 
++DEF_PARAM(pref_stridepc_acc_high_degree   , PREF_STRIDEPC_ACC_HIGH_DEGREE , uns    , uns       , 0           ,      ) 
+-- 
+2.43.0
+

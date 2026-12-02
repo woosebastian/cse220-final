@@ -1,0 +1,212 @@
+From 9048fcbf083ccdcc4d71543d408bedb5284a847a Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Tue, 17 Nov 2026 23:57:52 +0000
+Subject: [PATCH 04/16] Lab4: stridepc fractional-stride mode (off by default)
+
+Strides that are not a whole number of cache lines (e.g. -216B) appear as line
+steps alternating between two neighbors (-3/-4), which made the entry retrain
+forever. With --pref_stridepc_frac 1 the entry instead tracks the stride in
+1/256-line units and the range of positions consistent with every line it has
+observed, and prefetches the line each future access will touch. The accuracy
+throttle applies in this mode too.
+---
+ src/prefetcher/pref_stridepc.c         | 114 ++++++++++++++++++++++++-
+ src/prefetcher/pref_stridepc.h         |   7 ++
+ src/prefetcher/pref_stridepc.param.def |   3 +
+ 3 files changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/src/prefetcher/pref_stridepc.c b/src/prefetcher/pref_stridepc.c
+index eb9a90b..c0ac332 100644
+--- a/src/prefetcher/pref_stridepc.c
++++ b/src/prefetcher/pref_stridepc.c
+@@ -145,10 +145,11 @@ void pref_stridepc_dl0_miss(Addr lineAddr, Addr loadPC) {
+   pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_dcache[0], 0, lineAddr, loadPC, FALSE);
+ }
+ 
++static Flag stridepc_in_pref_hit = FALSE;  // Lab4: current training call is a prefetch hit
++
+ /* Lab4: first demand hit to a line this prefetcher brought in. Without this hook the
+    load's accesses to prefetched lines are invisible, so once prefetching works the
+    entry stops advancing until the next miss. */
+-static Flag stridepc_in_pref_hit = FALSE;  // Lab4: current training call is a prefetch hit
+ 
+ void pref_stridepc_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
+   if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT) {
+@@ -166,6 +167,97 @@ void pref_stridepc_umlc_pref_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32
+   }
+ }
+ 
++/* Lab4: fractional-stride step. A -216B stride appears as line steps of -3 and -4; the
++   entry tracks the stride as a fraction of a line and a phase-locked position, so each
++   predicted future access maps to the exact line it will touch. */
++static void stridepc_frac_step(Pref_StridePC* hwp, StridePC_Table_Entry* entry, uns8 proc_id, Addr curr_idx,
++                               int stride, Flag is_hit) {
++  int64 step256 = (int64)stride * 256;
++  int64 diff = step256 - (int64)entry->frac_q8;
++  if (diff < 0)
++    diff = -diff;
++  // the observed step must be the floor or ceiling of the fractional stride
++  if (diff >= 256 + 64) {
++    entry->frac_q8 = 0;
++    entry->trained = FALSE;
++    entry->train_num = 1;
++    entry->stride = stride;
++    return;
++  }
++  entry->frac_dsum += stride;
++  entry->frac_dcnt++;
++  if (entry->frac_dcnt >= 64) {  // exponential window over recent steps
++    entry->frac_dsum /= 2;
++    entry->frac_dcnt /= 2;
++  }
++  entry->frac_q8 = (int)(((int64)entry->frac_dsum * 256) / (int64)entry->frac_dcnt);
++  if (entry->frac_q8 > -256 && entry->frac_q8 < 256) {  // no longer a multi-line stride
++    entry->frac_q8 = 0;
++    entry->trained = FALSE;
++    entry->train_num = 1;
++    entry->stride = stride;
++    return;
++  }
++
++  // Position tracking: keep the range of positions consistent with every line observed so
++  // far (advance it one step, then intersect it with the line actually touched), and
++  // predict future lines from the middle of that range.
++  int64 line_lo = (int64)curr_idx * 256, line_hi = line_lo + 255;
++  int64 lo = entry->frac_lo + entry->frac_q8, hi = entry->frac_hi + entry->frac_q8;
++  if (lo < line_lo)
++    lo = line_lo;
++  if (hi > line_hi)
++    hi = line_hi;
++  if (lo > hi) {  // inconsistent (estimate drifted): restart from this line
++    lo = line_lo;
++    hi = line_hi;
++  }
++  entry->frac_lo = lo;
++  entry->frac_hi = hi;
++  if (entry->frac_ahead)
++    entry->frac_ahead--;  // one predicted step was just consumed
++  int64 mid = (lo + hi) / 2;
++
++  if (PREF_STRIDEPC_ADAPTIVE_DIST && !is_hit)  // a miss here means coverage was late or missing
++    entry->dist = MIN2(entry->dist + PREF_STRIDEPC_DIST_STEP, PREF_STRIDEPC_MAX_DISTANCE);
++  uns lookahead = PREF_STRIDEPC_ADAPTIVE_DIST ? entry->dist : hwp->distance;
++  uns degree = hwp->degree;
++
++  // the same per-entry accuracy throttle as the integer-stride path
++  if (PREF_STRIDEPC_ACC_THROTTLE) {
++    if (stridepc_in_pref_hit)
++      entry->acc_useful++;
++    if (entry->acc_state == 1) {
++      degree = 1;
++      lookahead = MIN2(lookahead, PREF_STRIDEPC_ACC_LOW_DIST);
++    } else if (entry->acc_state == 2 && PREF_STRIDEPC_ACC_HIGH_DEGREE) {
++      degree = PREF_STRIDEPC_ACC_HIGH_DEGREE;
++    }
++  }
++
++  for (uns ii = 0; ii < degree && entry->frac_ahead < lookahead; ii++) {
++    int64 pos = mid + (int64)(entry->frac_ahead + 1) * entry->frac_q8;
++    Addr line = (Addr)(pos >> 8);
++    if (line != entry->frac_last_line) {
++      if (!pref_addto_dest_req_queue(proc_id, hwp->type, line, hwp->hwp_info->id))
++        break;  // queue full
++      entry->frac_last_line = line;
++      entry->acc_issued++;
++    }
++    entry->frac_ahead++;
++  }
++
++  if (PREF_STRIDEPC_ACC_THROTTLE && entry->acc_issued >= PREF_STRIDEPC_ACC_WINDOW) {
++    int64 resolved = (int64)entry->acc_issued - (int64)entry->frac_ahead;  // not-yet-due ones excluded
++    if (resolved >= (int64)PREF_STRIDEPC_ACC_WINDOW / 2) {
++      uns pct = (uns)(100 * (int64)entry->acc_useful / resolved);
++      entry->acc_state = pct < PREF_STRIDEPC_ACC_LOW_PCT ? 1 : (pct >= PREF_STRIDEPC_ACC_HIGH_PCT ? 2 : 0);
++      entry->acc_issued = entry->frac_ahead;
++      entry->acc_useful = 0;
++    }
++  }
++}
++
+ /* Lab4: how many strides the frontier is ahead of the current access (both directions). */
+ static inline int64 stridepc_strides_ahead(Addr frontier, Addr curr, int stride) {
+   return ((int64)(frontier - curr)) / (int64)stride;
+@@ -211,6 +303,7 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+     stridepc_hwp->stride_table[idx].acc_issued = 0;
+     stridepc_hwp->stride_table[idx].acc_useful = 0;
+     stridepc_hwp->stride_table[idx].acc_state = 0;
++    stridepc_hwp->stride_table[idx].frac_q8 = 0;
+     stridepc_hwp->stride_table[idx].last_addr = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+     stridepc_hwp->stride_table[idx].load_addr = loadPC;
+     stridepc_hwp->stride_table[idx].last_access = cycle_count;
+@@ -241,6 +334,7 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+       entry->far_last_index = entry->pref_last_index;
+       entry->pref_first_index = entry->pref_last_index + entry->stride;  // first line the loop sends
+       entry->dist = stridepc_hwp->distance;
++      entry->frac_q8 = 0;
+       entry->pref_sent = 0;
+     }
+   } else {
+@@ -253,6 +347,13 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+     if (PREF_STRIDEPC_IGNORE_SAME_LINE && stride == 0)
+       return;
+ 
++    if (PREF_STRIDEPC_FRAC && entry->frac_q8 != 0) {  // Lab4: fractional-stride mode
++      if (stride != 0)
++        stridepc_frac_step(stridepc_hwp, entry, proc_id, curr_idx, stride, is_hit);
++      entry->last_addr = curr_idx;
++      return;
++    }
++
+     if (entry->pref_sent)
+       entry->pref_sent--;
+ 
+@@ -341,6 +442,17 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+           entry->far_last_index = pref_index;
+         }
+       }
++    } else if (PREF_STRIDEPC_FRAC && !PREF_STRIDEPC_USELOADADDR && stride != 0 &&
++               ((stride > 0) == (entry->stride > 0)) &&
++               (stride - entry->stride == 1 || entry->stride - stride == 1)) {
++      // Lab4: alternating neighbor steps (e.g. -3/-4): switch to fractional mode, no retrain
++      entry->frac_dsum = stride + entry->stride;
++      entry->frac_dcnt = 2;
++      entry->frac_q8 = entry->frac_dsum * 128;
++      entry->frac_lo = (int64)curr_idx * 256;
++      entry->frac_hi = entry->frac_lo + 255;
++      entry->frac_ahead = 0;
++      entry->frac_last_line = curr_idx;
+     } else {
+       // stride has changed...
+       // lets retrain
+diff --git a/src/prefetcher/pref_stridepc.h b/src/prefetcher/pref_stridepc.h
+index 562fcb0..358edfc 100644
+--- a/src/prefetcher/pref_stridepc.h
++++ b/src/prefetcher/pref_stridepc.h
+@@ -44,6 +44,13 @@ typedef struct StridePC_Table_Entry_Struct {
+   uns acc_issued;         // Lab4: prefetches issued in the current accuracy window
+   uns acc_useful;         // Lab4: demand hits on this entry's prefetched lines
+   uns acc_state;          // Lab4: 0 = normal, 1 = throttled (inaccurate), 2 = accurate
++  int frac_q8;            // Lab4: fractional stride in 1/256 lines (0 = not in fractional mode)
++  int frac_dsum;          // Lab4: sum of recent line steps (stride estimate)
++  uns frac_dcnt;          // Lab4: number of steps in frac_dsum
++  int64 frac_lo;          // Lab4: lowest position consistent with all observations, 1/256 lines
++  int64 frac_hi;          // Lab4: highest such position
++  uns frac_ahead;         // Lab4: future steps already prefetched
++  Addr frac_last_line;    // Lab4: last line issued (skip duplicates)
+   int stride;
+ 
+   Counter train_num;
+diff --git a/src/prefetcher/pref_stridepc.param.def b/src/prefetcher/pref_stridepc.param.def
+index 5cc4813..b8029e6 100644
+--- a/src/prefetcher/pref_stridepc.param.def
++++ b/src/prefetcher/pref_stridepc.param.def
+@@ -93,3 +93,6 @@ DEF_PARAM(pref_stridepc_acc_low_pct       , PREF_STRIDEPC_ACC_LOW_PCT     , uns
+ DEF_PARAM(pref_stridepc_acc_high_pct      , PREF_STRIDEPC_ACC_HIGH_PCT    , uns    , uns       , 50          ,      ) 
+ DEF_PARAM(pref_stridepc_acc_low_dist      , PREF_STRIDEPC_ACC_LOW_DIST    , uns    , uns       , 4           ,      ) 
+ DEF_PARAM(pref_stridepc_acc_high_degree   , PREF_STRIDEPC_ACC_HIGH_DEGREE , uns    , uns       , 0           ,      ) 
++// Fractional strides: when a trained entry sees line steps alternating between two neighbors
++// (e.g. -3/-4 for a -216B stride), track the stride in 1/256-line units instead of retraining.
++DEF_PARAM(pref_stridepc_frac              , PREF_STRIDEPC_FRAC            , Flag   , Flag      , FALSE       ,      ) 
+-- 
+2.43.0
+

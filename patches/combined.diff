@@ -1,0 +1,1676 @@
+diff --git a/src/param_files.def b/src/param_files.def
+index 7f2533b..8d47764 100644
+--- a/src/param_files.def
++++ b/src/param_files.def
+@@ -45,3 +45,4 @@
+ #include "prefetcher/pref_phase.param.def"
+ #include "prefetcher/pref_2dc.param.def"
+ #include "prefetcher/pref_markov.param.def"
++#include "prefetcher/pref_sms.param.def"
+diff --git a/src/prefetcher/pref.param.def b/src/prefetcher/pref.param.def
+index d145ac0..007f745 100644
+--- a/src/prefetcher/pref.param.def
++++ b/src/prefetcher/pref.param.def
+@@ -172,6 +172,26 @@ DEF_PARAM(utility_ratio_threshold, UTILITY_RATIO_THRESHOLD, float, float, 0.58,
+ DEF_PARAM(timeliness_ratio_threshold, TIMELINESS_RATIO_THRESHOLD, float, float, 0.82, )
+ DEF_PARAM(fdip_pref_no_latency, FDIP_PREF_NO_LATENCY, Flag, Flag, FALSE, )
+ DEF_PARAM(udp_useful_threshold, UDP_USEFUL_THRESHOLD, int, int, 0, )
++// Lab4: perceptron filter for DCACHE-bound prefetches (pref_ppf.c). Scores >= tau_hi go to the
++// DCACHE; with demote on, scores in [tau_lo, tau_hi) go to the MLC instead; the rest are dropped.
++DEF_PARAM(pref_ppf_on, PREF_PPF_ON, Flag, Flag, FALSE, )
++DEF_PARAM(pref_ppf_tau_hi, PREF_PPF_TAU_HI, int, int, 0, )
++DEF_PARAM(pref_ppf_tau_lo, PREF_PPF_TAU_LO, int, int, -16, )
++DEF_PARAM(pref_ppf_demote, PREF_PPF_DEMOTE, Flag, Flag, FALSE, )
++DEF_PARAM(pref_ppf_theta, PREF_PPF_THETA, uns, uns, 12, )
++DEF_PARAM(pref_ppf_weights_n, PREF_PPF_WEIGHTS_N, uns, uns, 1024, )
++DEF_PARAM(pref_ppf_ptable_n, PREF_PPF_PTABLE_N, uns, uns, 512, )
++DEF_PARAM(pref_ppf_rtable_n, PREF_PPF_RTABLE_N, uns, uns, 256, )
++// Lab4: comma-separated prefetcher names the filter applies to (e.g. "markov,stream"); "" = all
++DEF_PARAM( pref_ppf_types                      , PREF_PPF_TYPES                      , char*           , string             , ""        ,    )
++// Lab4: only enforce the filter while the DCACHE is under pressure: every gate_window demand
++// accesses, the filter is enforced if misses per 1000 accesses >= gate_permille (0 = always on).
++// While not enforced, every prefetch is admitted but the filter keeps training.
++DEF_PARAM(pref_ppf_gate_permille, PREF_PPF_GATE_PERMILLE, uns, uns, 0, )
++DEF_PARAM(pref_ppf_gate_window, PREF_PPF_GATE_WINDOW, uns, uns, 16384, )
++// Lab4: alternative gate on DCACHE demand misses per 1000 retired instructions (0 = off).
++// Takes precedence over pref_ppf_gate_permille when set.
++DEF_PARAM(pref_ppf_gate_mpki, PREF_PPF_GATE_MPKI, uns, uns, 0, )
+ DEF_PARAM(udp_weight_useful, UDP_WEIGHT_USEFUL, uns, uns, 4, )
+ DEF_PARAM(udp_weight_unuseful, UDP_WEIGHT_UNUSEFUL, uns, uns, 1, )
+ DEF_PARAM(udp_weight_positive_saturation, UDP_WEIGHT_POSITIVE_SATURATION, uns, uns, 2147483647, )
+diff --git a/src/prefetcher/pref_common.c b/src/prefetcher/pref_common.c
+index cdc0c51..86a7dc1 100644
+--- a/src/prefetcher/pref_common.c
++++ b/src/prefetcher/pref_common.c
+@@ -27,6 +27,7 @@
+  **mess* with
+  ***************************************************************************************/
+ 
++#include "prefetcher/pref_ppf.h"
+ #include <math.h>
+ #include <strings.h>
+ 
+@@ -58,6 +59,7 @@
+ #include "prefetcher/pref_ghb.h"
+ #include "prefetcher/pref_markov.h"
+ #include "prefetcher/pref_phase.h"
++#include "prefetcher/pref_sms.h"
+ 
+ #include "cmp_model.h"
+ #include "dcache_stage.h"
+@@ -231,6 +233,7 @@ void pref_init(void) {
+   }
+ 
+   pref.phase = 0;
++  ppf_init();  // Lab4
+ }
+ 
+ void pref_per_core_done(uns proc_id) {
+@@ -270,6 +273,11 @@ void pref_dl0_miss(Addr line_addr, Addr load_PC) {
+   int ii;
+   if (!PREF_FRAMEWORK_ON)
+     return;
++  if (PREF_PPF_ON) {  // Lab4: learn from misses on rejected lines; remember the trigger
++    ppf_on_demand_miss(line_addr);
++    ppf_on_access(TRUE);
++    ppf_set_trigger(load_PC, line_addr);
++  }
+   if (PREF_DL0_MISS_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_miss_func &&
+@@ -285,6 +293,10 @@ void pref_dl0_hit(Addr line_addr, Addr load_PC) {
+   int ii;
+   if (!PREF_FRAMEWORK_ON)
+     return;
++  if (PREF_PPF_ON) {  // Lab4
++    ppf_on_access(FALSE);
++    ppf_set_trigger(load_PC, line_addr);
++  }
+   if (PREF_DL0_HIT_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_hit_func &&
+@@ -304,6 +316,12 @@ void pref_dl0_pref_hit(uns8 proc_id, Addr line_addr, Addr load_PC, uns8 prefetch
+ 
+   pref_table[prefetcher_id].hwp_info->curr_useful_core[proc_id]++;
+ 
++  if (PREF_PPF_ON) {  // Lab4: an admitted prefetch was useful; remember the trigger
++    ppf_on_pref_hit(line_addr);
++    ppf_on_access(FALSE);
++    ppf_set_trigger(load_PC, line_addr);
++  }
++
+   if (PREF_DL0_HIT_ON) {
+     for (ii = 0; ii < pref_table_size; ii++) {
+       if (pref_table[ii].hwp_info->enabled && pref_table[ii].dl0_pref_hit &&
+@@ -650,11 +668,42 @@ static void pref_parse_level_config(const char* param_name, const char* value, P
+    point that turns a HWP_Type into the matching per-level request queue. The UL1
+    path uses the rich _set enqueue so distance/loadPC/global_hist/bw survive; DL0
+    and UMLC enqueues do not carry those (unchanged from before). */
++/* Lab4: does the prefetch filter apply to this prefetcher? pref_ppf_types lists the
++   prefetcher names it applies to; empty means all of them. Resolved once. */
++static Flag ppf_applies(uns8 prefetcher_id) {
++  static Flag resolved = FALSE;
++  static Flag applies[256];
++  if (!resolved) {
++    Flag all = (PREF_PPF_TYPES == NULL || PREF_PPF_TYPES[0] == '\0');
++    for (int ii = 0; ii < 256; ii++)
++      applies[ii] = all;
++    if (!all) {
++      char* copy = strdup(PREF_PPF_TYPES);
++      char* save = NULL;
++      for (char* tok = strtok_r(copy, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save)) {
++        int id = pref_find_hwp_by_name(tok);
++        ASSERTM(0, id >= 0, "pref_ppf_types: unknown prefetcher '%s'\n", tok);
++        applies[id] = TRUE;
++      }
++      free(copy);
++    }
++    resolved = TRUE;
++  }
++  return applies[prefetcher_id];
++}
++
+ Flag pref_addto_dest_req_queue_set(uns8 proc_id, HWP_Type dest, Addr line_index, uns8 prefetcher_id, uns distance,
+                                    Addr loadPC, uns32 global_hist, Flag bw) {
+   pref_feed_back_info_update(prefetcher_id);
+   switch (dest) {
+     case PREF_TO_DCACHE:
++      if (PREF_PPF_ON && ppf_applies(prefetcher_id)) {  // Lab4: filter DCACHE-bound prefetches
++        Ppf_Decision d = ppf_filter(line_index, prefetcher_id);
++        if (d == PPF_DROP)
++          return TRUE;  // report success so the prefetcher moves on instead of stalling
++        if (d == PPF_DEMOTE)
++          return pref_addto_umlc_req_queue(proc_id, line_index, prefetcher_id);
++      }
+       return pref_addto_dl0req_queue(proc_id, line_index, prefetcher_id);
+     case PREF_TO_UMLC:
+       return pref_addto_umlc_req_queue(proc_id, line_index, prefetcher_id);
+@@ -870,6 +919,8 @@ inline void pref_evictline_used(uns8 proc_id, Addr addr, Addr loadPC, uns32 glob
+ inline void pref_evictline_notused(uns8 proc_id, Addr addr, Addr loadPC, uns32 global_hist, uns8 prefetcher_id) {
+   if (!PREF_FRAMEWORK_ON)
+     return;
++  if (PREF_PPF_ON)
++    ppf_on_evict_unused(addr);  // Lab4: an admitted prefetch was never used
+   STAT_EVENT(proc_id, PREF_UNUSED_EVICT);
+   if (prefetcher_id)
+     pref_table[prefetcher_id].hwp_info->curr_unused_core[proc_id]++;
+diff --git a/src/prefetcher/pref_markov.c b/src/prefetcher/pref_markov.c
+index 39a1e44..742169f 100644
+--- a/src/prefetcher/pref_markov.c
++++ b/src/prefetcher/pref_markov.c
+@@ -86,8 +86,13 @@ void pref_markov_init(HWP* hwp) {
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC)) {
+     HWP_Type umlc_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
+     markov_prefetchers_array.markov_hwp_core_umlc = (Pref_Markov*)calloc(NUM_CORES, sizeof(Pref_Markov));
+-    for (uns i = 0; i < NUM_CORES; i++)
++    for (uns i = 0; i < NUM_CORES; i++) {
+       markov_prefetchers_array.markov_hwp_core_umlc[i].type = umlc_dest;
++      markov_prefetchers_array.markov_hwp_core_umlc[i].num_entries = PREF_MARKOV_MLC_NUM_ENTRIES;  // 0 = global
++      markov_prefetchers_array.markov_hwp_core_umlc[i].num_next_states = PREF_MARKOV_MLC_NUM_NEXT_STATES;
++      markov_prefetchers_array.markov_hwp_core_umlc[i].depth = PREF_MARKOV_MLC_DEPTH;  // 0 = global
++      markov_prefetchers_array.markov_hwp_core_umlc[i].chain_width = PREF_MARKOV_MLC_CHAIN_WIDTH;
++    }
+     markov_prefetchers_array.last_miss_addr_core_umlc = malloc(sizeof(Addr) * NUM_CORES);
+     init_markov(hwp, markov_prefetchers_array.markov_hwp_core_umlc, markov_prefetchers_array.last_miss_addr_core_umlc);
+   }
+@@ -108,12 +113,20 @@ void init_markov(HWP* hwp, Pref_Markov* markov_hwp_core, Addr* last_miss_addr_co
+     last_miss_addr_core[proc_id] = 0;
+     markov_hwp = &markov_hwp_core[proc_id];
+     markov_hwp->hwp_info = hwp->hwp_info;
++    if (!markov_hwp->num_entries)
++      markov_hwp->num_entries = PREF_MARKOV_NUM_ENTRIES;
++    if (!markov_hwp->num_next_states)
++      markov_hwp->num_next_states = PREF_MARKOV_NUM_NEXT_STATES;
++    if (!markov_hwp->depth)
++      markov_hwp->depth = PREF_MARKOV_DEPTH ? PREF_MARKOV_DEPTH : 1;
++    if (!markov_hwp->chain_width)
++      markov_hwp->chain_width = PREF_MARKOV_CHAIN_WIDTH;
+ 
+-    markov_hwp->markov_table = (Markov_Table_Entry**)calloc(PREF_MARKOV_NUM_ENTRIES, sizeof(Markov_Table_Entry*));
+-    for (ii = 0; ii < PREF_MARKOV_NUM_ENTRIES; ii++) {
++    markov_hwp->markov_table = (Markov_Table_Entry**)calloc(markov_hwp->num_entries, sizeof(Markov_Table_Entry*));
++    for (ii = 0; ii < markov_hwp->num_entries; ii++) {
+       markov_hwp->markov_table[ii] =
+-          (Markov_Table_Entry*)calloc(PREF_MARKOV_NUM_NEXT_STATES, sizeof(Markov_Table_Entry));
+-      for (jj = 0; jj < PREF_MARKOV_NUM_NEXT_STATES; jj++) {
++          (Markov_Table_Entry*)calloc(markov_hwp->num_next_states, sizeof(Markov_Table_Entry));
++      for (jj = 0; jj < markov_hwp->num_next_states; jj++) {
+         markov_hwp->markov_table[ii][jj].valid = 0;
+         markov_hwp->markov_table[ii][jj].next_addr = 0;
+         markov_hwp->markov_table[ii][jj].tag = 0;
+@@ -126,7 +139,8 @@ void init_markov(HWP* hwp, Pref_Markov* markov_hwp_core, Addr* last_miss_addr_co
+ void pref_markov_ul1_prefhit(uns8 proc_id, Addr lineAddr, Addr load_PC, uns32 global_hist) {
+   if (PREF_MARKOV_UPDATE_ON_PREF_HIT) {
+     pref_markov_update_table(&markov_prefetchers_array.markov_hwp_core_ul1[proc_id],
+-                             markov_prefetchers_array.last_miss_addr_core_ul1, proc_id, lineAddr, 0);
++                             markov_prefetchers_array.last_miss_addr_core_ul1, proc_id, lineAddr,
++                             PREF_MARKOV_PREFHIT_AS_MISS);
+   }
+   if (PREF_MARKOV_SEND_ON_PREF_HIT) {
+     pref_markov_send_prefetches(&markov_prefetchers_array.markov_hwp_core_ul1[proc_id], proc_id, lineAddr);
+@@ -142,7 +156,8 @@ void pref_markov_ul1_miss(uns8 proc_id, Addr lineAddr, Addr load_PC, uns32 globa
+ void pref_markov_umlc_prefhit(uns8 proc_id, Addr lineAddr, Addr load_PC, uns32 global_hist) {
+   if (PREF_MARKOV_UPDATE_ON_PREF_HIT) {
+     pref_markov_update_table(&markov_prefetchers_array.markov_hwp_core_umlc[proc_id],
+-                             markov_prefetchers_array.last_miss_addr_core_umlc, proc_id, lineAddr, 0);
++                             markov_prefetchers_array.last_miss_addr_core_umlc, proc_id, lineAddr,
++                             PREF_MARKOV_PREFHIT_AS_MISS);
+   }
+   if (PREF_MARKOV_SEND_ON_PREF_HIT) {
+     pref_markov_send_prefetches(&markov_prefetchers_array.markov_hwp_core_umlc[proc_id], proc_id, lineAddr);
+@@ -156,6 +171,8 @@ void pref_markov_umlc_miss(uns8 proc_id, Addr lineAddr, Addr load_PC, uns32 glob
+ }
+ /* Dcache (L1D) training: the dl0 dispatcher carries no proc_id. */
+ void pref_markov_dl0_hit(Addr lineAddr, Addr loadPC) {
++  if (PREF_MARKOV_DL0_PREF_HITS_ONLY)
++    return;  // Lab4: ordinary hits would push real miss-to-miss successors out of the table
+   if (PREF_MARKOV_UPDATE_ON_PREF_HIT) {
+     pref_markov_update_table(&markov_prefetchers_array.markov_hwp_core_dcache[0],
+                              markov_prefetchers_array.last_miss_addr_core_dcache, 0, lineAddr, 0);
+@@ -165,17 +182,77 @@ void pref_markov_dl0_hit(Addr lineAddr, Addr loadPC) {
+   }
+ }
+ 
++/* Lab4: first demand hit on a prefetched DCACHE line (dl0_pref_hit slot). */
++void pref_markov_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
++  if (!PREF_MARKOV_DL0_PREF_HITS_ONLY)
++    return;
++  if (PREF_MARKOV_UPDATE_ON_PREF_HIT)
++    pref_markov_update_table(&markov_prefetchers_array.markov_hwp_core_dcache[0],
++                             markov_prefetchers_array.last_miss_addr_core_dcache, 0, lineAddr,
++                             PREF_MARKOV_PREFHIT_AS_MISS);
++  if (PREF_MARKOV_SEND_ON_PREF_HIT)
++    pref_markov_send_prefetches(&markov_prefetchers_array.markov_hwp_core_dcache[0], 0, lineAddr);
++}
++
+ void pref_markov_dl0_miss(Addr lineAddr, Addr loadPC) {
+   pref_markov_update_table(&markov_prefetchers_array.markov_hwp_core_dcache[0],
+                            markov_prefetchers_array.last_miss_addr_core_dcache, 0, lineAddr, 1);
+   pref_markov_send_prefetches(&markov_prefetchers_array.markov_hwp_core_dcache[0], 0, lineAddr);
+ }
+ 
++/* Lab4: 64-bit mix of a line index, used for hashed set indexing and partial tags. */
++static inline uns64 markov_mix(uns64 x) {
++  x ^= x >> 13;
++  x ^= x >> 29;
++  x *= 0x9E3779B97F4A7C15ULL;  // multiplicative mix
++  return x;
++}
++
++/* Lab4: table set for a line address. With pref_markov_hash_index, higher address bits are
++   folded in so lines that share their low bits (regularly spaced data) don't all collide. */
++static inline unsigned markov_set_index(Pref_Markov* markov_hwp, Addr lineAddr) {
++  uns64 x = (uns64)(lineAddr >> LOG2(L1_LINE_SIZE));
++  if (PREF_MARKOV_HASH_INDEX)
++    x = markov_mix(x) >> 20;
++  return (unsigned)(x % markov_hwp->num_entries);
++}
++
++/* Lab4: the tag stored for a line: the full line address, or pref_markov_tag_bits of a hash of
++   it (taken from the top of the mix, independent of the set-index bits). */
++static inline Addr markov_stored_tag(Addr lineAddr) {
++  if (!PREF_MARKOV_TAG_BITS)
++    return lineAddr;
++  uns64 m = markov_mix((uns64)(lineAddr >> LOG2(L1_LINE_SIZE)));
++  return (Addr)(m >> (64 - PREF_MARKOV_TAG_BITS));
++}
++
++/* Lab4: encode a successor relative to its source line. Returns FALSE when the successor is
++   too far away to express in pref_markov_succ_bits (it is then not recorded). */
++static inline Flag markov_encode_succ(Addr src, Addr succ, Addr* enc) {
++  if (!PREF_MARKOV_SUCC_BITS) {
++    *enc = succ;
++    return TRUE;
++  }
++  int64 delta = (int64)(succ >> LOG2(L1_LINE_SIZE)) - (int64)(src >> LOG2(L1_LINE_SIZE));
++  int64 lim = (int64)1 << (PREF_MARKOV_SUCC_BITS - 1);
++  if (delta < -lim || delta >= lim)
++    return FALSE;
++  *enc = (Addr)(uns64)delta;
++  return TRUE;
++}
++
++static inline Addr markov_decode_succ(Addr src, Addr enc) {
++  if (!PREF_MARKOV_SUCC_BITS)
++    return enc;
++  int64 line = (int64)(src >> LOG2(L1_LINE_SIZE)) + (int64)(uns64)enc;
++  return (Addr)((uns64)line << LOG2(L1_LINE_SIZE));
++}
++
+ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core, uns8 proc_id, Addr current_addr,
+                               Flag true_miss) {
+   unsigned ii = 0;
+   Addr last_miss_addr = last_miss_addr_core[proc_id];
+-  unsigned table_index = (last_miss_addr >> LOG2(L1_LINE_SIZE)) % PREF_MARKOV_NUM_ENTRIES;
++  unsigned table_index = markov_set_index(markov_hwp, last_miss_addr);
+   Flag new_entry = 0;
+   Markov_Table_Entry temp = {0};
+ 
+@@ -184,11 +261,21 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+     return;
+   }
+ 
+-  for (ii = 0; ii < PREF_MARKOV_NUM_NEXT_STATES; ii++) {
++  // Lab4: compare and store the (possibly compact) tag and successor encodings
++  Addr stag = markov_stored_tag(last_miss_addr);
++  Addr enc_succ;
++  if (!markov_encode_succ(last_miss_addr, current_addr, &enc_succ)) {
++    if (true_miss)
++      last_miss_addr_core[proc_id] = current_addr;
++    return;  // too far away to record in a compact entry
++  }
++
++  for (ii = 0; ii < markov_hwp->num_next_states; ii++) {
+     if (markov_hwp->markov_table[table_index][ii].valid) {
+-      if ((markov_hwp->markov_table[table_index][ii].next_addr == current_addr) &&
+-          (markov_hwp->markov_table[table_index][ii].tag == last_miss_addr)) {
+-        if (markov_hwp->markov_table[table_index][ii].count < MAX_CTR)
++      if ((markov_hwp->markov_table[table_index][ii].next_addr == enc_succ) &&
++          (markov_hwp->markov_table[table_index][ii].tag == stag)) {
++        if (markov_hwp->markov_table[table_index][ii].count <
++            (PREF_MARKOV_COUNT_MAX ? (Counter)PREF_MARKOV_COUNT_MAX : MAX_CTR))  // Lab4: hardware-width counters
+           markov_hwp->markov_table[table_index][ii].count++;  // only used for
+                                                               // LFU, not used
+                                                               // for LRU
+@@ -201,7 +288,7 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+     }
+   }
+ 
+-  if (ii == PREF_MARKOV_NUM_NEXT_STATES) {
++  if (ii == markov_hwp->num_next_states) {
+     new_entry = 1;
+     ii--;
+   }
+@@ -211,17 +298,17 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+       markov_hwp->markov_table[table_index][ii] = markov_hwp->markov_table[table_index][ii - 1];
+ 
+     if (new_entry) {
+-      markov_hwp->markov_table[table_index][0].next_addr = current_addr;
++      markov_hwp->markov_table[table_index][0].next_addr = enc_succ;
+       markov_hwp->markov_table[table_index][0].valid = 1;
+-      markov_hwp->markov_table[table_index][0].tag = last_miss_addr;
++      markov_hwp->markov_table[table_index][0].tag = stag;
+       markov_hwp->markov_table[table_index][0].count = 1;
+     } else
+       markov_hwp->markov_table[table_index][0] = temp;
+   } else if (PREF_MARKOV_TABLE_UPDATE_POLICY == 1) {  // LFU
+     if (new_entry) {
+-      markov_hwp->markov_table[table_index][ii].next_addr = current_addr;
++      markov_hwp->markov_table[table_index][ii].next_addr = enc_succ;
+       markov_hwp->markov_table[table_index][ii].valid = 1;
+-      markov_hwp->markov_table[table_index][ii].tag = last_miss_addr;
++      markov_hwp->markov_table[table_index][ii].tag = stag;
+       markov_hwp->markov_table[table_index][ii].count = 1;
+     } else {
+       for (; ii > 0; ii--) {
+@@ -240,18 +327,33 @@ void pref_markov_update_table(Pref_Markov* markov_hwp, Addr* last_miss_addr_core
+ }
+ 
+ void pref_markov_send_prefetches(Pref_Markov* markov_hwp, uns8 proc_id, Addr miss_lineAddr) {
+-  unsigned ii = 0;
+-  unsigned table_index = (miss_lineAddr >> LOG2(L1_LINE_SIZE)) % PREF_MARKOV_NUM_ENTRIES;
+-
+-  for (ii = 0; ii < PREF_MARKOV_NUM_NEXT_STATES; ii++) {
+-    if (markov_hwp->markov_table[table_index][ii].valid) {
+-      if ((markov_hwp->markov_table[table_index][ii].tag == miss_lineAddr) &&
+-          (markov_hwp->markov_table[table_index][ii].count > PREF_MARKOV_SEND_THRESHOLD)) {
+-        pref_addto_dest_req_queue(proc_id, markov_hwp->type,
+-                                  markov_hwp->markov_table[table_index][ii].next_addr >> LOG2(L1_LINE_SIZE),
+-                                  markov_hwp->hwp_info->id);
++  // Lab4: with pref_markov_depth > 1, follow the most recent successor further ahead
++  // (depth 1 sends every successor of the miss, exactly as before).
++  Addr cur = miss_lineAddr;
++  uns depth = markov_hwp->depth ? markov_hwp->depth : 1;
++  for (uns d = 0; d < depth; d++) {
++    unsigned table_index = markov_set_index(markov_hwp, cur);
++    Addr cur_tag = markov_stored_tag(cur);
++    uns width = (d == 0) ? markov_hwp->num_next_states : markov_hwp->chain_width;
++    uns sent = 0;
++    Addr next = 0;
++    for (unsigned ii = 0; ii < markov_hwp->num_next_states; ii++) {
++      Markov_Table_Entry* e = &markov_hwp->markov_table[table_index][ii];
++      if (!e->valid)
++        break;
++      if (e->tag == cur_tag && e->count > PREF_MARKOV_SEND_THRESHOLD) {
++        Addr target = markov_decode_succ(cur, e->next_addr);
++        if (sent < width) {
++          pref_addto_dest_req_queue(proc_id, markov_hwp->type, target >> LOG2(L1_LINE_SIZE),
++                                    markov_hwp->hwp_info->id);
++          sent++;
++        }
++        if (!next)
++          next = target;  // most recent successor continues the chain
+       }
+-    } else
++    }
++    if (!next || next == miss_lineAddr)
+       break;
++    cur = next;
+   }
+ }
+diff --git a/src/prefetcher/pref_markov.h b/src/prefetcher/pref_markov.h
+index 5914dc4..b0447a8 100644
+--- a/src/prefetcher/pref_markov.h
++++ b/src/prefetcher/pref_markov.h
+@@ -41,6 +41,10 @@ typedef struct Pref_Markov_Struct {
+   HWP_Info* hwp_info;
+   Markov_Table_Entry** markov_table;
+   HWP_Type type;
++  uns num_entries;      // Lab4: per-instance table size (sets)
++  uns num_next_states;  // Lab4: per-instance successors per set
++  uns depth;            // Lab4: per-instance chain depth (0 = pref_markov_depth)
++  uns chain_width;      // Lab4: per-instance chain width (0 = pref_markov_chain_width)
+ } Pref_Markov;
+ 
+ typedef struct {
+@@ -59,6 +63,7 @@ void pref_markov_ul1_prefhit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 glo
+ void pref_markov_umlc_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ void pref_markov_umlc_prefhit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ void pref_markov_dl0_miss(Addr lineAddr, Addr loadPC);
++void pref_markov_dl0_pref_hit(Addr lineAddr, Addr loadPC);
+ void pref_markov_dl0_hit(Addr lineAddr, Addr loadPC);
+ /*************************************************************/
+ /* Internal function */
+diff --git a/src/prefetcher/pref_markov.param.def b/src/prefetcher/pref_markov.param.def
+index 75c2ae7..efce215 100644
+--- a/src/prefetcher/pref_markov.param.def
++++ b/src/prefetcher/pref_markov.param.def
+@@ -52,6 +52,30 @@
+ DEF_PARAM(debug_pref_markov               , DEBUG_PREF_MARKOV               , Flag    , Flag      , FALSE       ,      )
+ DEF_PARAM(pref_markov_num_entries         , PREF_MARKOV_NUM_ENTRIES         , uns     , uns       , 65536       ,      )
+ DEF_PARAM(pref_markov_num_next_states     , PREF_MARKOV_NUM_NEXT_STATES     , uns     , uns       , 8           ,      )
++// Lab4: table size for the instance trained at the MLC (0 = use pref_markov_num_entries/next_states)
++DEF_PARAM(pref_markov_mlc_num_entries     , PREF_MARKOV_MLC_NUM_ENTRIES     , uns     , uns       , 0           ,      )
++DEF_PARAM(pref_markov_mlc_num_next_states , PREF_MARKOV_MLC_NUM_NEXT_STATES , uns     , uns       , 0           ,      )
++// Lab4: the DCACHE instance trains on prefetch hits instead of on every ordinary DCACHE hit
++DEF_PARAM(pref_markov_dl0_pref_hits_only  , PREF_MARKOV_DL0_PREF_HITS_ONLY  , Flag    , Flag      , FALSE       ,      )
++// Lab4: a demand hit on a prefetched line counts as the next miss in the learned sequence
++DEF_PARAM(pref_markov_prefhit_as_miss     , PREF_MARKOV_PREFHIT_AS_MISS     , Flag    , Flag      , FALSE       ,      )
++// Lab4: follow the most recent successor this many steps ahead (1 = original behavior);
++// beyond the first step, prefetch up to chain_width successors per step
++DEF_PARAM(pref_markov_depth               , PREF_MARKOV_DEPTH               , uns     , uns       , 1           ,      )
++DEF_PARAM(pref_markov_chain_width         , PREF_MARKOV_CHAIN_WIDTH         , uns     , uns       , 1           ,      )
++// Lab4: chain depth / width for the instance trained at the MLC (0 = use pref_markov_depth/chain_width)
++DEF_PARAM(pref_markov_mlc_depth           , PREF_MARKOV_MLC_DEPTH           , uns     , uns       , 0           ,      )
++DEF_PARAM(pref_markov_mlc_chain_width     , PREF_MARKOV_MLC_CHAIN_WIDTH     , uns     , uns       , 0           ,      )
++// Lab4: pick the table set from a hash of the line address instead of its low bits
++// (spreads regularly spaced lines across sets; tags stay full addresses)
++DEF_PARAM(pref_markov_hash_index          , PREF_MARKOV_HASH_INDEX          , Flag    , Flag      , FALSE       ,      )
++// Lab4: saturate successor counters at this value (3 = 2-bit counters; 0 = unbounded, original)
++DEF_PARAM(pref_markov_count_max           , PREF_MARKOV_COUNT_MAX           , uns     , uns       , 0           ,      )
++// Lab4: compact entries. tag_bits > 0 stores only that many tag bits (a hash of the line
++// address); succ_bits > 0 stores each successor as a signed line offset from the missing line,
++// and successors farther away than the offset can express are not recorded. 0 = full address.
++DEF_PARAM(pref_markov_tag_bits            , PREF_MARKOV_TAG_BITS            , uns     , uns       , 0           ,      )
++DEF_PARAM(pref_markov_succ_bits           , PREF_MARKOV_SUCC_BITS           , uns     , uns       , 0           ,      )
+ DEF_PARAM(pref_markov_send_on_pref_hit    , PREF_MARKOV_SEND_ON_PREF_HIT    , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_update_on_pref_hit  , PREF_MARKOV_UPDATE_ON_PREF_HIT  , Flag    , Flag      , TRUE        ,      )
+ DEF_PARAM(pref_markov_table_update_policy , PREF_MARKOV_TABLE_UPDATE_POLICY , uns8    , uns8      , 0           ,      ) // 0=LRU, 1=LFU
+diff --git a/src/prefetcher/pref_ppf.c b/src/prefetcher/pref_ppf.c
+new file mode 100644
+index 0000000..1096d9f
+--- /dev/null
++++ b/src/prefetcher/pref_ppf.c
+@@ -0,0 +1,185 @@
++/* pref_ppf: see pref_ppf.h */
++
++#include "prefetcher/pref_ppf.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "globals/global_defs.h"
++#include "globals/global_types.h"
++#include "globals/utils.h"
++#include "globals/global_vars.h"
++
++#include "memory/memory.param.h"
++#include "prefetcher/pref.param.h"
++
++#define PPF_NFEAT 6
++#define PPF_WMAX 15  /* 5-bit signed weights */
++#define PPF_WMIN (-16)
++
++typedef struct {
++  Flag valid;
++  Flag used;
++  uns16 tag;              /* 16-bit partial tag of the target line */
++  Addr line;              /* (debug only) */
++  uns16 idx[PPF_NFEAT];   /* weight indices used for this decision */
++  int sum;                /* score at decision time */
++} Ppf_Entry;
++
++static int8* ppf_w;        /* PPF_NFEAT x weights_n */
++static Ppf_Entry* ppf_pt;  /* admitted prefetches, waiting for an outcome */
++static Ppf_Entry* ppf_rt;  /* dropped or demoted prefetches */
++static uns ppf_wn, ppf_pn, ppf_rn;
++static Addr ppf_trig_pc, ppf_trig_line;
++static Counter ppf_win_access, ppf_win_miss;  /* pressure gate: current window */
++static Counter ppf_win_inst_start;             /* retired instructions at window start */
++static Flag ppf_enforce;                       /* filter currently enforced */
++
++static inline uns64 ppf_mix(uns64 x) {
++  x ^= x >> 33;
++  x *= 0xff51afd7ed558ccdULL;
++  x ^= x >> 33;
++  x *= 0xc4ceb9fe1a85ec53ULL;
++  x ^= x >> 33;
++  return x;
++}
++
++void ppf_init(void) {
++  if (!PREF_PPF_ON)
++    return;
++  ppf_wn = PREF_PPF_WEIGHTS_N;
++  ppf_pn = PREF_PPF_PTABLE_N;
++  ppf_rn = PREF_PPF_RTABLE_N;
++  ppf_w = (int8*)calloc(PPF_NFEAT * ppf_wn, sizeof(int8));
++  ppf_pt = (Ppf_Entry*)calloc(ppf_pn, sizeof(Ppf_Entry));
++  ppf_rt = (Ppf_Entry*)calloc(ppf_rn, sizeof(Ppf_Entry));
++  ppf_win_access = ppf_win_miss = 0;
++  ppf_win_inst_start = 0;
++  ppf_enforce = (PREF_PPF_GATE_PERMILLE == 0 && PREF_PPF_GATE_MPKI == 0);  // gated: start off
++}
++
++void ppf_on_access(Flag miss) {
++  if (!PREF_PPF_ON || (!PREF_PPF_GATE_PERMILLE && !PREF_PPF_GATE_MPKI))
++    return;
++  ppf_win_access++;
++  if (miss)
++    ppf_win_miss++;
++  if (ppf_win_access >= PREF_PPF_GATE_WINDOW) {
++    if (PREF_PPF_GATE_MPKI) {  // demand misses per 1000 retired instructions
++      Counter insts = inst_count[0] - ppf_win_inst_start;
++      ppf_enforce = insts > 0 && (ppf_win_miss * 1000 >= (Counter)PREF_PPF_GATE_MPKI * insts);
++      ppf_win_inst_start = inst_count[0];
++    } else {  // demand misses per 1000 DCACHE accesses
++      ppf_enforce = (ppf_win_miss * 1000 >= (Counter)PREF_PPF_GATE_PERMILLE * ppf_win_access);
++    }
++    ppf_win_access = ppf_win_miss = 0;
++  }
++}
++
++void ppf_set_trigger(Addr load_PC, Addr line_addr) {
++  ppf_trig_pc = load_PC;
++  ppf_trig_line = line_addr >> LOG2(DCACHE_LINE_SIZE);
++}
++
++static void ppf_features(Addr line_index, uns8 pid, uns16* idx) {
++  int64 delta = (int64)line_index - (int64)ppf_trig_line;
++  int64 d = delta > 63 ? 63 : (delta < -64 ? -64 : delta);  // 7-bit signed distance bucket
++  uns64 db = (uns64)(d & 0x7f);
++  uns64 pc = (uns64)ppf_trig_pc;
++  uns64 f[PPF_NFEAT] = {
++      pc,                                         // which load triggered it
++      pc ^ ((uns64)pid << 52),                    // that load, per prefetcher
++      db | ((uns64)pid << 8),                     // distance ahead, per prefetcher
++      pc ^ (db << 56),                            // that load, per distance
++      ((uns64)(line_index & 63)) | ((uns64)pid << 8),  // line's position in its 4KB page
++      (uns64)line_index,                          // the target line itself
++  };
++  for (uns i = 0; i < PPF_NFEAT; i++)
++    idx[i] = (uns16)(ppf_mix(f[i] + 0x9E3779B97F4A7C15ULL * (i + 1)) % ppf_wn);
++}
++
++static int ppf_score(const uns16* idx) {
++  int s = 0;
++  for (uns i = 0; i < PPF_NFEAT; i++)
++    s += ppf_w[i * ppf_wn + idx[i]];
++  return s;
++}
++
++/* Perceptron update with a margin: train while the outcome disagrees with the score
++   or the score is not yet confidently past +/- theta. y = +1 useful, -1 useless. */
++static void ppf_train(const uns16* idx, int sum, int y) {
++  int theta = (int)PREF_PPF_THETA;
++  if ((y > 0 && sum >= theta) || (y < 0 && sum <= -theta))
++    return;
++  for (uns i = 0; i < PPF_NFEAT; i++) {
++    int8* w = &ppf_w[i * ppf_wn + idx[i]];
++    int v = *w + y;
++    *w = (int8)(v > PPF_WMAX ? PPF_WMAX : (v < PPF_WMIN ? PPF_WMIN : v));
++  }
++}
++
++static inline uns ppf_slot(Addr line_index, uns n) {
++  return (uns)(ppf_mix((uns64)line_index) % n);
++}
++static inline uns16 ppf_tag(Addr line_index) {
++  return (uns16)(ppf_mix((uns64)line_index) >> 48);
++}
++
++static void ppf_record(Ppf_Entry* table, uns n, Addr line_index, const uns16* idx, int sum) {
++  Ppf_Entry* e = &table[ppf_slot(line_index, n)];
++  e->valid = TRUE;
++  e->used = FALSE;
++  e->tag = ppf_tag(line_index);
++  e->line = line_index;
++  memcpy(e->idx, idx, sizeof(e->idx));
++  e->sum = sum;
++}
++
++static Ppf_Entry* ppf_lookup(Ppf_Entry* table, uns n, Addr line_index) {
++  Ppf_Entry* e = &table[ppf_slot(line_index, n)];
++  return (e->valid && e->tag == ppf_tag(line_index)) ? e : NULL;
++}
++
++Ppf_Decision ppf_filter(Addr line_index, uns8 prefetcher_id) {
++  if (!PREF_PPF_ON)
++    return PPF_ADMIT;
++  uns16 idx[PPF_NFEAT];
++  ppf_features(line_index, prefetcher_id, idx);
++  int sum = ppf_score(idx);
++  if (sum >= PREF_PPF_TAU_HI || !ppf_enforce) {  // not enforced: admit, but keep learning
++    ppf_record(ppf_pt, ppf_pn, line_index, idx, sum);
++    return PPF_ADMIT;
++  }
++  ppf_record(ppf_rt, ppf_rn, line_index, idx, sum);
++  return (PREF_PPF_DEMOTE && sum >= PREF_PPF_TAU_LO) ? PPF_DEMOTE : PPF_DROP;
++}
++
++void ppf_on_pref_hit(Addr line_addr) {
++  if (!PREF_PPF_ON)
++    return;
++  Ppf_Entry* e = ppf_lookup(ppf_pt, ppf_pn, line_addr >> LOG2(DCACHE_LINE_SIZE));
++  if (e && !e->used) {
++    ppf_train(e->idx, e->sum, +1);
++    e->used = TRUE;
++  }
++}
++
++void ppf_on_evict_unused(Addr line_addr) {
++  if (!PREF_PPF_ON)
++    return;
++  Ppf_Entry* e = ppf_lookup(ppf_pt, ppf_pn, line_addr >> LOG2(DCACHE_LINE_SIZE));
++  if (e && !e->used) {
++    ppf_train(e->idx, e->sum, -1);
++    e->valid = FALSE;
++  }
++}
++
++void ppf_on_demand_miss(Addr line_addr) {
++  if (!PREF_PPF_ON)
++    return;
++  Ppf_Entry* e = ppf_lookup(ppf_rt, ppf_rn, line_addr >> LOG2(DCACHE_LINE_SIZE));
++  if (e) {  // the filter turned this line away, and the program needed it
++    ppf_train(e->idx, e->sum, +1);
++    e->valid = FALSE;
++  }
++}
+diff --git a/src/prefetcher/pref_ppf.h b/src/prefetcher/pref_ppf.h
+new file mode 100644
+index 0000000..984daaf
+--- /dev/null
++++ b/src/prefetcher/pref_ppf.h
+@@ -0,0 +1,26 @@
++/* pref_ppf: perceptron filter for prefetches headed to the DCACHE (Lab4).
++ *
++ * Every DCACHE-bound prefetch, from any prefetcher, is scored by summing small
++ * signed weights selected by a few features (triggering load PC, prefetcher,
++ * distance from the trigger, position in the page, target line). High scores are
++ * admitted to the DCACHE, middle scores can be demoted to the MLC, low scores are
++ * dropped. Weights train on outcomes: a demand hit on an admitted prefetch is
++ * useful, an unused eviction is useless, and a demand miss on a line the filter
++ * turned away means it should have been admitted.
++ */
++#ifndef __PREF_PPF_H__
++#define __PREF_PPF_H__
++
++#include "globals/global_types.h"
++
++typedef enum { PPF_DROP = 0, PPF_DEMOTE = 1, PPF_ADMIT = 2 } Ppf_Decision;
++
++void ppf_init(void);
++void ppf_set_trigger(Addr load_PC, Addr line_addr);
++Ppf_Decision ppf_filter(Addr line_index, uns8 prefetcher_id);
++void ppf_on_pref_hit(Addr line_addr);     /* first demand hit on a prefetched DCACHE line */
++void ppf_on_evict_unused(Addr line_addr); /* a prefetched line evicted without being used */
++void ppf_on_demand_miss(Addr line_addr);  /* a demand DCACHE miss */
++void ppf_on_access(Flag miss);             /* every demand DCACHE access (pressure gate) */
++
++#endif /* #ifndef __PREF_PPF_H__ */
+diff --git a/src/prefetcher/pref_sms.c b/src/prefetcher/pref_sms.c
+new file mode 100644
+index 0000000..b4a100a
+--- /dev/null
++++ b/src/prefetcher/pref_sms.c
+@@ -0,0 +1,238 @@
++/* Lab4: spatial footprint prefetcher. See pref_sms.h. */
++
++#include "prefetcher/pref_sms.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "globals/assert.h"
++#include "globals/global_defs.h"
++#include "globals/global_types.h"
++#include "globals/global_vars.h"
++#include "globals/utils.h"
++
++#include "memory/memory.param.h"
++#include "prefetcher/pref_common.h"
++#include "prefetcher/pref_sms.param.h"
++
++typedef struct {
++  Flag valid;
++  Addr region;     /* region number (line index >> log2(region lines)) */
++  uns pht_index;   /* where the footprint will be stored */
++  uns pht_tag;
++  uns long_index;  /* Bingo: (PC, trigger line) table set */
++  uns long_tag;    /* Bingo: (PC, trigger line) tag */
++  uns trig_off;    /* trigger's offset within the region */
++  uns64 footprint; /* lines touched in the region so far */
++  Counter lru;
++} Sms_Agt_Entry;
++
++typedef struct {
++  Flag valid;
++  Flag confirmed; /* footprint seen in two overlapping generations */
++  uns tag;
++  uns64 footprint;
++  Counter lru;
++} Sms_Pht_Entry;
++
++static struct {
++  Flag on;
++  HWP* hwp;
++  HWP_Type dest;
++  uns shift; /* log2(region lines) */
++  Sms_Agt_Entry* agt;
++  Sms_Pht_Entry* pht;   /* (PC, offset) patterns */
++  Sms_Pht_Entry* lpht;  /* Bingo: (PC, trigger line) patterns */
++  Counter clock;
++} sms;
++
++static inline uns64 sms_mix(uns64 x) {
++  x ^= x >> 33;
++  x *= 0xff51afd7ed558ccdULL;
++  x ^= x >> 33;
++  x *= 0xc4ceb9fe1a85ec53ULL;
++  x ^= x >> 33;
++  return x;
++}
++
++void pref_sms_init(HWP* hwp) {
++  if (!pref_hwp_enabled(hwp) || !pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_DCACHE))
++    return;  // DCACHE-trained only
++  uns r = PREF_SMS_REGION_LINES;
++  ASSERTM(0, r >= 2 && r <= 64 && (r & (r - 1)) == 0, "pref_sms_region_lines must be a power of two in [2, 64]\n");
++  hwp->hwp_info->enabled = TRUE;
++  sms.on = TRUE;
++  sms.hwp = hwp;
++  sms.dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_DCACHE);
++  sms.shift = 0;
++  while ((1u << sms.shift) < r)
++    sms.shift++;
++  sms.agt = (Sms_Agt_Entry*)calloc(PREF_SMS_AGT_N, sizeof(Sms_Agt_Entry));
++  sms.pht = (Sms_Pht_Entry*)calloc(PREF_SMS_PHT_SETS * PREF_SMS_PHT_WAYS, sizeof(Sms_Pht_Entry));
++  sms.lpht = PREF_SMS_LONG_SETS ? (Sms_Pht_Entry*)calloc(PREF_SMS_LONG_SETS * PREF_SMS_LONG_WAYS, sizeof(Sms_Pht_Entry))
++                                : NULL;
++  sms.clock = 0;
++}
++
++static inline uns sms_popcount(uns64 x) {
++  uns n = 0;
++  while (x) {
++    x &= x - 1;
++    n++;
++  }
++  return n;
++}
++
++static Sms_Pht_Entry* sms_find(Sms_Pht_Entry* table, uns ways, uns index, uns tag) {
++  Sms_Pht_Entry* set = &table[index * ways];
++  for (uns w = 0; w < ways; w++)
++    if (set[w].valid && set[w].tag == tag)
++      return &set[w];
++  return NULL;
++}
++
++static Sms_Pht_Entry* sms_victim(Sms_Pht_Entry* table, uns ways, uns index) {
++  Sms_Pht_Entry* set = &table[index * ways];
++  Sms_Pht_Entry* e = &set[0];
++  for (uns w = 0; w < ways; w++) {
++    if (!set[w].valid)
++      return &set[w];
++    if (set[w].lru < e->lru)
++      e = &set[w];
++  }
++  return e;
++}
++
++/* Update an entry with a new generation's footprint (confirmation logic). */
++static void sms_update(Sms_Pht_Entry* e, uns64 footprint, uns64 trigger_bit) {
++  uns64 common = e->footprint & footprint;
++  if (!PREF_SMS_CONFIRM || sms_popcount(common | trigger_bit) >= PREF_SMS_MIN_LINES) {
++    e->footprint = (PREF_SMS_KEEP_LATEST || !PREF_SMS_CONFIRM) ? footprint : (common | trigger_bit);
++    e->confirmed = TRUE;
++  } else {
++    e->footprint = footprint;
++    e->confirmed = FALSE;
++  }
++  e->lru = ++sms.clock;
++}
++
++static void sms_insert(Sms_Pht_Entry* e, uns tag, uns64 footprint, Flag confirmed) {
++  e->valid = TRUE;
++  e->confirmed = confirmed;
++  e->tag = tag;
++  e->footprint = footprint;  // the most recent generation's footprint
++  e->lru = ++sms.clock;
++}
++
++/* End of a generation: store its footprint under (PC, offset), and with Bingo under
++   (PC, trigger line) as well. */
++static void sms_store(const Sms_Agt_Entry* a) {
++  uns64 trig = 1ULL << a->trig_off;
++  Sms_Pht_Entry* s = sms_find(sms.pht, PREF_SMS_PHT_WAYS, a->pht_index, a->pht_tag);
++  if (s)
++    sms_update(s, a->footprint, trig);
++  if (sms.lpht) {
++    Sms_Pht_Entry* l = sms_find(sms.lpht, PREF_SMS_LONG_WAYS, a->long_index, a->long_tag);
++    if (l)
++      sms_update(l, a->footprint, trig);
++    else {
++      // A new trigger address starts confirmed if it agrees with its (PC, offset) pattern.
++      Flag ok = !PREF_SMS_CONFIRM ||
++                (s && sms_popcount((s->footprint & a->footprint) | trig) >= PREF_SMS_MIN_LINES);
++      sms_insert(sms_victim(sms.lpht, PREF_SMS_LONG_WAYS, a->long_index), a->long_tag, a->footprint, ok);
++    }
++  }
++  if (!s)  // with confirmation, a new (PC, offset) pattern must repeat before it is used
++    sms_insert(sms_victim(sms.pht, PREF_SMS_PHT_WAYS, a->pht_index), a->pht_tag, a->footprint, !PREF_SMS_CONFIRM);
++}
++
++/* Pattern for a trigger: an exact (PC, line) match first, then (PC, offset). */
++static Sms_Pht_Entry* sms_predict(uns index, uns tag, uns long_index, uns long_tag) {
++  if (sms.lpht) {
++    Sms_Pht_Entry* l = sms_find(sms.lpht, PREF_SMS_LONG_WAYS, long_index, long_tag);
++    if (l && l->confirmed)
++      return l;
++  }
++  Sms_Pht_Entry* s = sms_find(sms.pht, PREF_SMS_PHT_WAYS, index, tag);
++  return (s && s->confirmed) ? s : NULL;
++}
++
++static void sms_access(Addr lineAddr, Addr loadPC) {
++  if (!sms.on)
++    return;
++  Addr line = lineAddr >> LOG2(DCACHE_LINE_SIZE);
++  Addr region = line >> sms.shift;
++  uns off = (uns)(line & ((1u << sms.shift) - 1));
++
++  // Region already active: record the line in its footprint.
++  Sms_Agt_Entry* victim = &sms.agt[0];
++  for (uns i = 0; i < PREF_SMS_AGT_N; i++) {
++    Sms_Agt_Entry* a = &sms.agt[i];
++    if (a->valid && a->region == region) {
++      a->footprint |= 1ULL << off;
++      a->lru = ++sms.clock;
++      return;
++    }
++    if (!a->valid)
++      victim = a;
++    else if (victim->valid && a->lru < victim->lru)
++      victim = a;
++  }
++
++  // Trigger. The region pushed out of the active table ends its generation:
++  // store its footprint if it touched enough lines.
++  if (victim->valid && sms_popcount(victim->footprint) >= PREF_SMS_MIN_LINES)
++    sms_store(victim);
++
++  uns64 h = sms_mix(((uns64)loadPC << 6) ^ off);
++  uns index = (uns)(h % PREF_SMS_PHT_SETS);
++  uns tag = (uns)((h >> 40) & ((1u << PREF_SMS_PHT_TAG_BITS) - 1));
++  uns long_index = 0, long_tag = 0;
++  if (sms.lpht) {  // long event: the trigger load and its exact line
++    uns64 lh = sms_mix(((uns64)loadPC << 24) ^ (uns64)line);
++    long_index = (uns)(lh % PREF_SMS_LONG_SETS);
++    long_tag = (uns)((lh >> 40) & ((1u << PREF_SMS_LONG_TAG_BITS) - 1));
++  }
++  victim->valid = TRUE;
++  victim->region = region;
++  victim->pht_index = index;
++  victim->pht_tag = tag;
++  victim->long_index = long_index;
++  victim->long_tag = long_tag;
++  victim->trig_off = off;
++  victim->footprint = 1ULL << off;
++  victim->lru = ++sms.clock;
++
++  // Predict: prefetch the stored footprint for this (PC, offset), nearest lines first.
++  Sms_Pht_Entry* p = sms_predict(index, tag, long_index, long_tag);
++  if (!p)
++    return;
++  p->lru = ++sms.clock;
++  uns64 want = p->footprint & ~(1ULL << off);
++  uns n = 1u << sms.shift, sent = 0;
++  Addr base = region << sms.shift;
++  for (uns d = 1; d < n && want && sent < PREF_SMS_MAX_DEGREE; d++) {
++    int cand[2] = {(int)off + (int)d, (int)off - (int)d};
++    for (uns k = 0; k < 2 && sent < PREF_SMS_MAX_DEGREE; k++) {
++      int o = cand[k];
++      if (o < 0 || o >= (int)n || !(want & (1ULL << o)))
++        continue;
++      want &= ~(1ULL << o);
++      if (!pref_addto_dest_req_queue(0, sms.dest, base + (Addr)o, sms.hwp->hwp_info->id))
++        return;  // queue full
++      sent++;
++    }
++  }
++}
++
++void pref_sms_dl0_miss(Addr lineAddr, Addr loadPC) {
++  sms_access(lineAddr, loadPC);
++}
++
++void pref_sms_dl0_hit(Addr lineAddr, Addr loadPC) {
++  sms_access(lineAddr, loadPC);
++}
++
++void pref_sms_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
++  sms_access(lineAddr, loadPC);
++}
+diff --git a/src/prefetcher/pref_sms.h b/src/prefetcher/pref_sms.h
+new file mode 100644
+index 0000000..f6efb9b
+--- /dev/null
++++ b/src/prefetcher/pref_sms.h
+@@ -0,0 +1,21 @@
++/* Lab4: spatial footprint prefetcher (SMS-style, Somogyi et al., ISCA 2006).
++ *
++ * Memory is split into regions (2KB by default). The first access to a region that
++ * is not being tracked is its trigger; from then on every line touched in the region
++ * is recorded as its footprint. When the region stops being tracked (pushed out of
++ * the active table), the footprint is stored in a pattern table indexed by the
++ * trigger load's PC and the trigger's offset within the region. The next trigger by
++ * the same load at the same offset prefetches the stored footprint, nearest lines
++ * first.
++ */
++#ifndef __PREF_SMS_H__
++#define __PREF_SMS_H__
++
++#include "prefetcher/pref_common.h"
++
++void pref_sms_init(HWP* hwp);
++void pref_sms_dl0_miss(Addr lineAddr, Addr loadPC);
++void pref_sms_dl0_hit(Addr lineAddr, Addr loadPC);
++void pref_sms_dl0_pref_hit(Addr lineAddr, Addr loadPC);
++
++#endif /* #ifndef __PREF_SMS_H__ */
+diff --git a/src/prefetcher/pref_sms.param.def b/src/prefetcher/pref_sms.param.def
+new file mode 100644
+index 0000000..c7fa5a4
+--- /dev/null
++++ b/src/prefetcher/pref_sms.param.def
+@@ -0,0 +1,41 @@
++/* Copyright 2020 HPS/SAFARI Research Groups
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy of
++ * this software and associated documentation files (the "Software"), to deal in
++ * the Software without restriction, including without limitation the rights to
++ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++ * of the Software, and to permit persons to whom the Software is furnished to do
++ * so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ */
++
++/* Lab4: spatial footprint prefetcher (SMS-style), trained at the DCACHE.
++   DEF_PARAM(  Option, Variable Name, Type, Function, Default Value, Const) */
++
++// Region size in cache lines (power of two, at most 64). 32 lines = 2KB.
++DEF_PARAM(pref_sms_region_lines, PREF_SMS_REGION_LINES, uns, uns, 32, )
++// Active regions tracked at once (their footprints are still being recorded).
++DEF_PARAM(pref_sms_agt_n, PREF_SMS_AGT_N, uns, uns, 64, )
++// Pattern table: sets x ways, indexed by a hash of (trigger load PC, trigger offset).
++DEF_PARAM(pref_sms_pht_sets, PREF_SMS_PHT_SETS, uns, uns, 512, )
++DEF_PARAM(pref_sms_pht_ways, PREF_SMS_PHT_WAYS, uns, uns, 2, )
++DEF_PARAM(pref_sms_pht_tag_bits, PREF_SMS_PHT_TAG_BITS, uns, uns, 10, )
++// Only remember footprints touching at least this many lines (including the trigger).
++DEF_PARAM(pref_sms_min_lines, PREF_SMS_MIN_LINES, uns, uns, 2, )
++// At most this many prefetches per trigger.
++DEF_PARAM(pref_sms_max_degree, PREF_SMS_MAX_DEGREE, uns, uns, 32, )
++// Only prefetch confirmed patterns: a key's footprint must repeat (overlap with its previous
++// footprint) before it is used, and only the lines common to both are kept.
++DEF_PARAM(pref_sms_confirm, PREF_SMS_CONFIRM, Flag, Flag, TRUE, )
++// With confirmation: 0 = keep only lines common to both generations (more accurate, can only
++// shrink); 1 = keep the latest footprint once confirmed (can grow back if objects vary).
++DEF_PARAM(pref_sms_keep_latest, PREF_SMS_KEEP_LATEST, Flag, Flag, TRUE, )
++// Bingo-style lookup (Bakhshalipour et al., HPCA 2019): a second pattern table indexed and
++// tagged by the exact trigger (PC + line). Lookups prefer an exact match there, then fall back
++// to the (PC, offset) table. A new exact entry starts confirmed if it agrees with the
++// (PC, offset) pattern. 0 sets = off.
++DEF_PARAM(pref_sms_long_sets, PREF_SMS_LONG_SETS, uns, uns, 0, )
++DEF_PARAM(pref_sms_long_ways, PREF_SMS_LONG_WAYS, uns, uns, 2, )
++DEF_PARAM(pref_sms_long_tag_bits, PREF_SMS_LONG_TAG_BITS, uns, uns, 12, )
+diff --git a/src/prefetcher/pref_sms.param.h b/src/prefetcher/pref_sms.param.h
+new file mode 100644
+index 0000000..c0790c7
+--- /dev/null
++++ b/src/prefetcher/pref_sms.param.h
+@@ -0,0 +1,10 @@
++#ifndef __PREF_SMS_PARAM_H__
++#define __PREF_SMS_PARAM_H__
++
++#include "globals/global_types.h"
++
++#define DEF_PARAM(name, variable, type, func, def, const) extern const type variable;
++#include "pref_sms.param.def"
++#undef DEF_PARAM
++
++#endif
+diff --git a/src/prefetcher/pref_stream.c b/src/prefetcher/pref_stream.c
+index eaf91da..fff8671 100644
+--- a/src/prefetcher/pref_stream.c
++++ b/src/prefetcher/pref_stream.c
+@@ -110,40 +110,45 @@ void pref_stream_init(HWP* hwp) {
+     stream_prefetchers_array.pref_stream_core_dcache = (Pref_Stream*)calloc(NUM_CORES, sizeof(Pref_Stream));
+     for (uns p = 0; p < NUM_CORES; p++)
+       stream_prefetchers_array.pref_stream_core_dcache[p].type = dcache_dest;
+-    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_dcache);
++    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_dcache, TRUE);
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC)) {
+     HWP_Type umlc_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
+     stream_prefetchers_array.pref_stream_core_umlc = (Pref_Stream*)calloc(NUM_CORES, sizeof(Pref_Stream));
+     for (uns p = 0; p < NUM_CORES; p++)
+       stream_prefetchers_array.pref_stream_core_umlc[p].type = umlc_dest;
+-    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_umlc);
++    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_umlc, FALSE);
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UL1)) {
+     HWP_Type ul1_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UL1);
+     stream_prefetchers_array.pref_stream_core_ul1 = (Pref_Stream*)calloc(NUM_CORES, sizeof(Pref_Stream));
+     for (uns p = 0; p < NUM_CORES; p++)
+       stream_prefetchers_array.pref_stream_core_ul1[p].type = ul1_dest;
+-    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_ul1);
++    init_stream_core(hwp, stream_prefetchers_array.pref_stream_core_ul1, FALSE);
+   }
+ }
+ 
+-void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
++void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core, Flag dl0) {
+   uns8 proc_id;
++  // Lab4: the DCACHE instance may override the global stream settings
++#define DL0_OR(param, global) ((dl0 && (param)) ? (param) : (global))
+   for (proc_id = 0; proc_id < NUM_CORES; proc_id++) {
+     pref_stream_core[proc_id].hwp_info = hwp->hwp_info;
++    pref_stream_core[proc_id].buffer_n = DL0_OR(PREF_STREAM_DL0_BUFFER_N, STREAM_BUFFER_N);
++    pref_stream_core[proc_id].start_dis = DL0_OR(PREF_STREAM_DL0_START_DIS, STREAM_START_DIS);
++    pref_stream_core[proc_id].init_length = DL0_OR(PREF_STREAM_DL0_LENGTH, STREAM_LENGTH);
+ 
+     if (PREF_STREAM_PER_CORE_ENABLE) {
+-      pref_stream_core[proc_id].stream = (Stream_Buffer*)calloc(STREAM_BUFFER_N, sizeof(Stream_Buffer));
+-      memset(pref_stream_core[proc_id].stream, 0, STREAM_BUFFER_N * sizeof(Stream_Buffer));
++      pref_stream_core[proc_id].stream = (Stream_Buffer*)calloc(pref_stream_core[proc_id].buffer_n, sizeof(Stream_Buffer));
++      memset(pref_stream_core[proc_id].stream, 0, pref_stream_core[proc_id].buffer_n * sizeof(Stream_Buffer));
+       pref_stream_core[proc_id].train_filter = (Addr*)calloc(TRAIN_FILTER_SIZE, sizeof(Addr));
+       memset(pref_stream_core[proc_id].train_filter, 0, TRAIN_FILTER_SIZE * sizeof(Addr));
+       pref_stream_core[proc_id].train_filter_no = (int*)malloc(sizeof(int));
+       *(pref_stream_core[proc_id].train_filter_no) = 0;
+     }
+ 
+-    pref_stream_core[proc_id].train_num = STREAM_TRAIN_NUM;
+-    pref_stream_core[proc_id].distance = STREAM_LENGTH;
++    pref_stream_core[proc_id].train_num = DL0_OR(PREF_STREAM_DL0_TRAIN_NUM, STREAM_TRAIN_NUM);
++    pref_stream_core[proc_id].distance = DL0_OR(PREF_STREAM_DL0_LENGTH, STREAM_LENGTH);
+     pref_stream_core[proc_id].pref_degree_vals[0] = 4;
+     pref_stream_core[proc_id].pref_degree_vals[1] = 8;
+     pref_stream_core[proc_id].pref_degree_vals[2] = 16;
+@@ -151,7 +156,7 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
+     pref_stream_core[proc_id].pref_degree_vals[4] = 64;
+     pref_stream_core[proc_id].pref_degree_vals[5] = 64;
+ 
+-    pref_stream_core[proc_id].num_tosend = STREAM_PREFETCH_N;
++    pref_stream_core[proc_id].num_tosend = DL0_OR(PREF_STREAM_DL0_PREFETCH_N, STREAM_PREFETCH_N);
+     pref_stream_core[proc_id].num_tosend_vals[0] = 1;
+     pref_stream_core[proc_id].num_tosend_vals[1] = 1;
+     pref_stream_core[proc_id].num_tosend_vals[2] = 2;
+@@ -161,8 +166,8 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
+   }
+ 
+   if (!PREF_STREAM_PER_CORE_ENABLE) {
+-    pref_stream_core[0].stream = (Stream_Buffer*)calloc(STREAM_BUFFER_N, sizeof(Stream_Buffer));
+-    memset(pref_stream_core[0].stream, 0, STREAM_BUFFER_N * sizeof(Stream_Buffer));
++    pref_stream_core[0].stream = (Stream_Buffer*)calloc(pref_stream_core[0].buffer_n, sizeof(Stream_Buffer));
++    memset(pref_stream_core[0].stream, 0, pref_stream_core[0].buffer_n * sizeof(Stream_Buffer));
+     pref_stream_core[0].train_filter = (Addr*)calloc(TRAIN_FILTER_SIZE, sizeof(Addr));
+     memset(pref_stream_core[0].train_filter, 0, TRAIN_FILTER_SIZE * sizeof(Addr));
+     pref_stream_core[0].train_filter_no = (int*)malloc(sizeof(int));
+@@ -176,6 +181,8 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
+   }
+ }
+ 
++#undef DL0_OR
++
+ void pref_stream_train(Pref_Stream* pref_stream, uns8 proc_id, Addr line_addr, Addr load_PC, uns32 global_hist,
+                        Flag create, Flag is_mlc) /* line_addr: the first
+                                        address of the cache
+@@ -312,7 +319,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+           "extra_dis should not be used when altering prefetcher state\n");
+ 
+   // First check for a trained buffer
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->sp <= line_index) && (stream->ep + extra_dis >= line_index) && (stream->dir == 1)) ||
+@@ -327,7 +334,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+   }
+ 
+   if (train || create) {
+-    for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++    for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+       Stream_Buffer* stream = &pref_stream->stream[ii];
+       if (stream->valid && !stream->trained) {
+         if ((stream->sp <= (line_index + STREAM_TRAIN_LENGTH)) && (stream->sp >= (line_index - STREAM_TRAIN_LENGTH))) {
+@@ -343,7 +350,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+             if (stream->train_hit > pref_stream->train_num) {
+               stream->trained = TRUE;
+               stream->start_vline = stream->sp;
+-              stream->ep = (dir > 0) ? line_index + STREAM_START_DIS : line_index - STREAM_START_DIS;  // BUG: 57
++              stream->ep = (dir > 0) ? line_index + pref_stream->start_dis : line_index - pref_stream->start_dis;  // BUG: 57
+               // check for address space overflow
+               if (get_proc_id_from_cmp_addr(stream->ep << LOG2(DCACHE_LINE_SIZE)) != proc_id) {
+                 stream->valid = FALSE;
+@@ -368,7 +375,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+ 
+   if (create) {
+     // search for invalid buffer
+-    for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++    for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+       if (!pref_stream->stream[ii].valid) {
+         lru_index = ii;
+         break;
+@@ -380,7 +387,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+     if (lru_index == -1) {
+       lru_index = 0;
+ 
+-      for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++      for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+         if (pref_stream->stream[ii].lru < pref_stream->stream[lru_index].lru) {
+           lru_index = ii;
+         }
+@@ -405,7 +412,7 @@ int pref_stream_train_create_stream_buffer(Pref_Stream* pref_stream, uns8 proc_i
+     lru_stream->buffer_full = FALSE;
+     lru_stream->pause = 0;
+ 
+-    lru_stream->length = STREAM_LENGTH;
++    lru_stream->length = pref_stream->init_length;
+     lru_stream->pref_issued = 0;
+     lru_stream->pref_useful = 0;
+ 
+@@ -499,7 +506,7 @@ void pref_stream_remove_redundant_stream(Pref_Stream* pref_stream, int hit_index
+   int ii;
+   Stream_Buffer* hit_stream = &pref_stream->stream[hit_index];
+ 
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (ii == hit_index || !stream->valid)
+       continue;
+@@ -524,7 +531,7 @@ void pref_stream_acc_ul1_useful(Pref_Stream* pref_stream, Addr line_index) {
+   uns ii;
+   if (!pref_stream)
+     return;
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->start_vline <= line_index) && (stream->ep >= line_index) && (stream->dir == 1)) ||
+@@ -540,7 +547,7 @@ void pref_stream_acc_ul1_issued(Pref_Stream* pref_stream, Addr line_index) {
+   uns ii;
+   if (!pref_stream)
+     return;
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->start_vline <= line_index) && (stream->ep >= line_index) && (stream->dir == 1)) ||
+@@ -555,7 +562,7 @@ void pref_stream_acc_ul1_issued(Pref_Stream* pref_stream, Addr line_index) {
+ // IGNORE
+ void pref_stream_throttle_streams(Pref_Stream* pref_stream, Addr line_index) {
+   int ii;
+-  for (ii = 0; ii < STREAM_BUFFER_N; ii++) {
++  for (ii = 0; ii < pref_stream->buffer_n; ii++) {
+     Stream_Buffer* stream = &pref_stream->stream[ii];
+     if (stream->valid && stream->trained) {
+       if (((stream->ep - PREF_ACC_DISTANCE_10 <= line_index) && (stream->ep >= line_index) && (stream->dir == 1)) ||
+@@ -584,7 +591,7 @@ void pref_stream_per_core_done(uns proc_id) {
+   for (uns cc = 0; cc < sizeof(cores) / sizeof(cores[0]); cc++) {
+     if (!cores[cc])
+       continue;
+-    for (uns ii = 0; ii < STREAM_BUFFER_N; ii++) {
++    for (uns ii = 0; ii < cores[cc][proc_id].buffer_n; ii++) {
+       Stream_Buffer* stream = &cores[cc][proc_id].stream[ii];
+       if (PREF_STREAM_PER_CORE_ENABLE || (stream->sp >> (58 - LOG2(DCACHE_LINE_SIZE))) == proc_id) {
+         collect_stream_stats(stream);
+diff --git a/src/prefetcher/pref_stream.h b/src/prefetcher/pref_stream.h
+index fc0577a..4fb1535 100644
+--- a/src/prefetcher/pref_stream.h
++++ b/src/prefetcher/pref_stream.h
+@@ -75,6 +75,9 @@ typedef struct Pref_Stream_struct {
+ 
+   uns train_num;  // With pref accuracy, dynamically tune the train length
+   uns distance;
++  uns buffer_n;     // Lab4: per-instance number of stream buffers
++  uns start_dis;    // Lab4: per-instance start distance
++  uns init_length;  // Lab4: per-instance initial stream length
+   uns pref_degree_vals[10];
+ 
+   uns num_tosend;
+@@ -102,7 +105,7 @@ void pref_stream_umlc_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global
+ void pref_stream_dl0_miss(Addr lineAddr, Addr loadPC);
+ void pref_stream_dl0_hit(Addr lineAddr, Addr loadPC);
+ /*************************************************************/
+-void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core);
++void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core, Flag dl0);
+ void pref_stream_train(Pref_Stream* pref_stream, uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist,
+                        Flag create, Flag is_mlc);
+ 
+diff --git a/src/prefetcher/pref_stridepc.c b/src/prefetcher/pref_stridepc.c
+index f936567..c0ac332 100644
+--- a/src/prefetcher/pref_stridepc.c
++++ b/src/prefetcher/pref_stridepc.c
+@@ -80,6 +80,10 @@ void pref_stridepc_init(HWP* hwp) {
+     for (uns i = 0; i < NUM_CORES; i++)
+       stridepc_prefetche_array.stridepc_hwp_core_dcache[i].type = dcache_dest;
+     init_stridepc(hwp, stridepc_prefetche_array.stridepc_hwp_core_dcache);
++    for (uns i = 0; i < NUM_CORES; i++) {
++      stridepc_prefetche_array.stridepc_hwp_core_dcache[i].distance = PREF_STRIDEPC_DISTANCE;
++      stridepc_prefetche_array.stridepc_hwp_core_dcache[i].degree = PREF_STRIDEPC_DEGREE;
++    }
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC)) {
+     HWP_Type umlc_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
+@@ -87,6 +91,12 @@ void pref_stridepc_init(HWP* hwp) {
+     for (uns i = 0; i < NUM_CORES; i++)
+       stridepc_prefetche_array.stridepc_hwp_core_umlc[i].type = umlc_dest;
+     init_stridepc(hwp, stridepc_prefetche_array.stridepc_hwp_core_umlc);
++    for (uns i = 0; i < NUM_CORES; i++) {
++      stridepc_prefetche_array.stridepc_hwp_core_umlc[i].distance =
++          PREF_STRIDEPC_MLC_DISTANCE ? PREF_STRIDEPC_MLC_DISTANCE : PREF_STRIDEPC_DISTANCE;
++      stridepc_prefetche_array.stridepc_hwp_core_umlc[i].degree =
++          PREF_STRIDEPC_MLC_DEGREE ? PREF_STRIDEPC_MLC_DEGREE : PREF_STRIDEPC_DEGREE;
++    }
+   }
+   if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UL1)) {
+     HWP_Type ul1_dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UL1);
+@@ -94,6 +104,10 @@ void pref_stridepc_init(HWP* hwp) {
+     for (uns i = 0; i < NUM_CORES; i++)
+       stridepc_prefetche_array.stridepc_hwp_core_ul1[i].type = ul1_dest;
+     init_stridepc(hwp, stridepc_prefetche_array.stridepc_hwp_core_ul1);
++    for (uns i = 0; i < NUM_CORES; i++) {
++      stridepc_prefetche_array.stridepc_hwp_core_ul1[i].distance = PREF_STRIDEPC_DISTANCE;
++      stridepc_prefetche_array.stridepc_hwp_core_ul1[i].degree = PREF_STRIDEPC_DEGREE;
++    }
+   }
+ }
+ 
+@@ -131,6 +145,124 @@ void pref_stridepc_dl0_miss(Addr lineAddr, Addr loadPC) {
+   pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_dcache[0], 0, lineAddr, loadPC, FALSE);
+ }
+ 
++static Flag stridepc_in_pref_hit = FALSE;  // Lab4: current training call is a prefetch hit
++
++/* Lab4: first demand hit to a line this prefetcher brought in. Without this hook the
++   load's accesses to prefetched lines are invisible, so once prefetching works the
++   entry stops advancing until the next miss. */
++
++void pref_stridepc_dl0_pref_hit(Addr lineAddr, Addr loadPC) {
++  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT) {
++    stridepc_in_pref_hit = TRUE;
++    pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_dcache[0], 0, lineAddr, loadPC, TRUE);
++    stridepc_in_pref_hit = FALSE;
++  }
++}
++
++void pref_stridepc_umlc_pref_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
++  if (PREF_STRIDEPC_TRAIN_ON_PREF_HIT) {
++    stridepc_in_pref_hit = TRUE;
++    pref_stridepc_train(&stridepc_prefetche_array.stridepc_hwp_core_umlc[proc_id], proc_id, lineAddr, loadPC, TRUE);
++    stridepc_in_pref_hit = FALSE;
++  }
++}
++
++/* Lab4: fractional-stride step. A -216B stride appears as line steps of -3 and -4; the
++   entry tracks the stride as a fraction of a line and a phase-locked position, so each
++   predicted future access maps to the exact line it will touch. */
++static void stridepc_frac_step(Pref_StridePC* hwp, StridePC_Table_Entry* entry, uns8 proc_id, Addr curr_idx,
++                               int stride, Flag is_hit) {
++  int64 step256 = (int64)stride * 256;
++  int64 diff = step256 - (int64)entry->frac_q8;
++  if (diff < 0)
++    diff = -diff;
++  // the observed step must be the floor or ceiling of the fractional stride
++  if (diff >= 256 + 64) {
++    entry->frac_q8 = 0;
++    entry->trained = FALSE;
++    entry->train_num = 1;
++    entry->stride = stride;
++    return;
++  }
++  entry->frac_dsum += stride;
++  entry->frac_dcnt++;
++  if (entry->frac_dcnt >= 64) {  // exponential window over recent steps
++    entry->frac_dsum /= 2;
++    entry->frac_dcnt /= 2;
++  }
++  entry->frac_q8 = (int)(((int64)entry->frac_dsum * 256) / (int64)entry->frac_dcnt);
++  if (entry->frac_q8 > -256 && entry->frac_q8 < 256) {  // no longer a multi-line stride
++    entry->frac_q8 = 0;
++    entry->trained = FALSE;
++    entry->train_num = 1;
++    entry->stride = stride;
++    return;
++  }
++
++  // Position tracking: keep the range of positions consistent with every line observed so
++  // far (advance it one step, then intersect it with the line actually touched), and
++  // predict future lines from the middle of that range.
++  int64 line_lo = (int64)curr_idx * 256, line_hi = line_lo + 255;
++  int64 lo = entry->frac_lo + entry->frac_q8, hi = entry->frac_hi + entry->frac_q8;
++  if (lo < line_lo)
++    lo = line_lo;
++  if (hi > line_hi)
++    hi = line_hi;
++  if (lo > hi) {  // inconsistent (estimate drifted): restart from this line
++    lo = line_lo;
++    hi = line_hi;
++  }
++  entry->frac_lo = lo;
++  entry->frac_hi = hi;
++  if (entry->frac_ahead)
++    entry->frac_ahead--;  // one predicted step was just consumed
++  int64 mid = (lo + hi) / 2;
++
++  if (PREF_STRIDEPC_ADAPTIVE_DIST && !is_hit)  // a miss here means coverage was late or missing
++    entry->dist = MIN2(entry->dist + PREF_STRIDEPC_DIST_STEP, PREF_STRIDEPC_MAX_DISTANCE);
++  uns lookahead = PREF_STRIDEPC_ADAPTIVE_DIST ? entry->dist : hwp->distance;
++  uns degree = hwp->degree;
++
++  // the same per-entry accuracy throttle as the integer-stride path
++  if (PREF_STRIDEPC_ACC_THROTTLE) {
++    if (stridepc_in_pref_hit)
++      entry->acc_useful++;
++    if (entry->acc_state == 1) {
++      degree = 1;
++      lookahead = MIN2(lookahead, PREF_STRIDEPC_ACC_LOW_DIST);
++    } else if (entry->acc_state == 2 && PREF_STRIDEPC_ACC_HIGH_DEGREE) {
++      degree = PREF_STRIDEPC_ACC_HIGH_DEGREE;
++    }
++  }
++
++  for (uns ii = 0; ii < degree && entry->frac_ahead < lookahead; ii++) {
++    int64 pos = mid + (int64)(entry->frac_ahead + 1) * entry->frac_q8;
++    Addr line = (Addr)(pos >> 8);
++    if (line != entry->frac_last_line) {
++      if (!pref_addto_dest_req_queue(proc_id, hwp->type, line, hwp->hwp_info->id))
++        break;  // queue full
++      entry->frac_last_line = line;
++      entry->acc_issued++;
++    }
++    entry->frac_ahead++;
++  }
++
++  if (PREF_STRIDEPC_ACC_THROTTLE && entry->acc_issued >= PREF_STRIDEPC_ACC_WINDOW) {
++    int64 resolved = (int64)entry->acc_issued - (int64)entry->frac_ahead;  // not-yet-due ones excluded
++    if (resolved >= (int64)PREF_STRIDEPC_ACC_WINDOW / 2) {
++      uns pct = (uns)(100 * (int64)entry->acc_useful / resolved);
++      entry->acc_state = pct < PREF_STRIDEPC_ACC_LOW_PCT ? 1 : (pct >= PREF_STRIDEPC_ACC_HIGH_PCT ? 2 : 0);
++      entry->acc_issued = entry->frac_ahead;
++      entry->acc_useful = 0;
++    }
++  }
++}
++
++/* Lab4: how many strides the frontier is ahead of the current access (both directions). */
++static inline int64 stridepc_strides_ahead(Addr frontier, Addr curr, int stride) {
++  return ((int64)(frontier - curr)) / (int64)stride;
++}
++
+ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAddr, Addr loadPC, Flag is_hit) {
+   int ii;
+   int idx = -1;
+@@ -167,6 +299,11 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+     stridepc_hwp->stride_table[idx].stride = 0;
+     stridepc_hwp->stride_table[idx].train_num = 0;
+     stridepc_hwp->stride_table[idx].pref_sent = 0;
++    // Lab4: accuracy state belongs to the load (PC), so it survives retraining
++    stridepc_hwp->stride_table[idx].acc_issued = 0;
++    stridepc_hwp->stride_table[idx].acc_useful = 0;
++    stridepc_hwp->stride_table[idx].acc_state = 0;
++    stridepc_hwp->stride_table[idx].frac_q8 = 0;
+     stridepc_hwp->stride_table[idx].last_addr = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+     stridepc_hwp->stride_table[idx].load_addr = loadPC;
+     stridepc_hwp->stride_table[idx].last_access = cycle_count;
+@@ -190,13 +327,33 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+     if (entry->train_num == PREF_STRIDEPC_TRAINNUM) {
+       entry->trained = TRUE;
+       entry->start_index = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+-      entry->pref_last_index = entry->start_index + (PREF_STRIDEPC_STARTDIS * entry->stride);
++      if (PREF_STRIDEPC_FIX_NEG_STRIDE)  // Lab4: signed math, so negative strides work
++        entry->pref_last_index = entry->start_index + (int64)PREF_STRIDEPC_STARTDIS * (int64)entry->stride;
++      else
++        entry->pref_last_index = entry->start_index + (PREF_STRIDEPC_STARTDIS * entry->stride);
++      entry->far_last_index = entry->pref_last_index;
++      entry->pref_first_index = entry->pref_last_index + entry->stride;  // first line the loop sends
++      entry->dist = stridepc_hwp->distance;
++      entry->frac_q8 = 0;
+       entry->pref_sent = 0;
+     }
+   } else {
+     Addr pref_index;
+     Addr curr_idx = (PREF_STRIDEPC_USELOADADDR ? lineAddr : lineIndex);
+ 
++    // Lab4: another access to the same line says nothing about the stride. The original
++    // code treats it as a stride change and retrains, so loads that touch each line
++    // several times (sub-line strides) keep retraining and never prefetch.
++    if (PREF_STRIDEPC_IGNORE_SAME_LINE && stride == 0)
++      return;
++
++    if (PREF_STRIDEPC_FRAC && entry->frac_q8 != 0) {  // Lab4: fractional-stride mode
++      if (stride != 0)
++        stridepc_frac_step(stridepc_hwp, entry, proc_id, curr_idx, stride, is_hit);
++      entry->last_addr = curr_idx;
++      return;
++    }
++
+     if (entry->pref_sent)
+       entry->pref_sent--;
+ 
+@@ -204,7 +361,38 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+         (((stride > 0) && (curr_idx >= entry->start_index) && (curr_idx <= entry->pref_last_index)) ||
+          ((stride < 0) && (curr_idx <= entry->start_index) && (curr_idx >= entry->pref_last_index)))) {
+       // all good. continue sending out prefetches
+-      for (ii = 0; (ii < PREF_STRIDEPC_DEGREE && entry->pref_sent < PREF_STRIDEPC_DISTANCE); ii++, entry->pref_sent++) {
++
++      // Lab4 adaptive distance: a demand miss on a line at or past the first line this entry
++      // prefetched (and inside its range) means that prefetch arrived late, so look farther ahead.
++      if (PREF_STRIDEPC_ADAPTIVE_DIST && !is_hit &&
++          stridepc_strides_ahead(curr_idx, entry->pref_first_index, entry->stride) >= 0) {
++        entry->dist = MIN2(entry->dist + PREF_STRIDEPC_DIST_STEP, PREF_STRIDEPC_MAX_DISTANCE);
++      }
++      uns lookahead = PREF_STRIDEPC_ADAPTIVE_DIST ? entry->dist : stridepc_hwp->distance;
++      uns degree = stridepc_hwp->degree;
++
++      // Lab4 accuracy throttle. A prefetch hit on a line at or past this entry's first
++      // prefetched line counts as one of its useful prefetches.
++      if (PREF_STRIDEPC_ACC_THROTTLE) {
++        if (stridepc_in_pref_hit &&
++            stridepc_strides_ahead(curr_idx, entry->pref_first_index, entry->stride) >= 0)
++          entry->acc_useful++;
++        if (entry->acc_state == 1) {  // inaccurate: one prefetch at a time, close ahead
++          degree = 1;
++          lookahead = MIN2(lookahead, PREF_STRIDEPC_ACC_LOW_DIST);
++        } else if (entry->acc_state == 2 && PREF_STRIDEPC_ACC_HIGH_DEGREE) {
++          degree = PREF_STRIDEPC_ACC_HIGH_DEGREE;  // accurate: allowed to be more aggressive
++        }
++      }
++      // Lab4: with the cap, "distance" bounds how far the frontier runs ahead of the
++      // current access. Without it (original), a load that touches the same line many
++      // times advances the frontier on every touch, so it can run arbitrarily far ahead.
++      for (ii = 0; (ii < (int)degree &&
++                    (PREF_STRIDEPC_CAP_LOOKAHEAD
++                         ? stridepc_strides_ahead(entry->pref_last_index, curr_idx, entry->stride) <
++                               (int64)lookahead
++                         : entry->pref_sent < stridepc_hwp->distance));
++           ii++, entry->pref_sent++) {
+         pref_index = entry->pref_last_index + entry->stride;
+ 
+         ASSERT(proc_id, proc_id == (pref_index >> (58 - LOG2(DCACHE_LINE_SIZE))));
+@@ -217,7 +405,54 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+ 
+         // q is full
+         entry->pref_last_index = pref_index;
++        entry->acc_issued++;
++      }
++
++      // Lab4: evaluate accuracy once per window. Prefetches between the current access and the
++      // frontier cannot have been used yet, so they are excluded from the denominator.
++      if (PREF_STRIDEPC_ACC_THROTTLE && entry->acc_issued >= PREF_STRIDEPC_ACC_WINDOW) {
++        int64 pending = stridepc_strides_ahead(entry->pref_last_index, curr_idx, entry->stride);
++        int64 resolved = (int64)entry->acc_issued - MAX2(pending, (int64)0);
++        if (resolved >= (int64)PREF_STRIDEPC_ACC_WINDOW / 2) {
++          uns pct = (uns)(100 * (int64)entry->acc_useful / resolved);
++          if (pct < PREF_STRIDEPC_ACC_LOW_PCT)
++            entry->acc_state = 1;
++          else if (pct >= PREF_STRIDEPC_ACC_HIGH_PCT)
++            entry->acc_state = 2;
++          else
++            entry->acc_state = 0;
++          entry->acc_issued = MAX2(pending, (int64)0);  // keep the not-yet-resolved ones
++          entry->acc_useful = 0;
++        }
++      }
++
++      // Lab4: dual destination. The DCACHE-trained instance also runs a second,
++      // farther frontier whose prefetches fill the MLC, so the near DCACHE prefetches
++      // later find their lines in the MLC instead of waiting on DRAM.
++      if (PREF_STRIDEPC_FAR_ON && stridepc_hwp->type == PREF_TO_DCACHE && !PREF_STRIDEPC_USELOADADDR) {
++        if (stridepc_strides_ahead(entry->far_last_index, entry->pref_last_index, entry->stride) < 0)
++          entry->far_last_index = entry->pref_last_index;  // never trail the near frontier
++        for (ii = 0; ii < (int)PREF_STRIDEPC_FAR_DEGREE &&
++                     stridepc_strides_ahead(entry->far_last_index, curr_idx, entry->stride) <
++                         (int64)PREF_STRIDEPC_FAR_DISTANCE;
++             ii++) {
++          pref_index = entry->far_last_index + entry->stride;
++          if (!pref_addto_dest_req_queue(proc_id, PREF_TO_UMLC, pref_index, stridepc_hwp->hwp_info->id))
++            break;  // MLC prefetch queue is full
++          entry->far_last_index = pref_index;
++        }
+       }
++    } else if (PREF_STRIDEPC_FRAC && !PREF_STRIDEPC_USELOADADDR && stride != 0 &&
++               ((stride > 0) == (entry->stride > 0)) &&
++               (stride - entry->stride == 1 || entry->stride - stride == 1)) {
++      // Lab4: alternating neighbor steps (e.g. -3/-4): switch to fractional mode, no retrain
++      entry->frac_dsum = stride + entry->stride;
++      entry->frac_dcnt = 2;
++      entry->frac_q8 = entry->frac_dsum * 128;
++      entry->frac_lo = (int64)curr_idx * 256;
++      entry->frac_hi = entry->frac_lo + 255;
++      entry->frac_ahead = 0;
++      entry->frac_last_line = curr_idx;
+     } else {
+       // stride has changed...
+       // lets retrain
+diff --git a/src/prefetcher/pref_stridepc.h b/src/prefetcher/pref_stridepc.h
+index a5729d1..358edfc 100644
+--- a/src/prefetcher/pref_stridepc.h
++++ b/src/prefetcher/pref_stridepc.h
+@@ -38,6 +38,19 @@ typedef struct StridePC_Table_Entry_Struct {
+   Addr load_addr;
+   Addr start_index;
+   Addr pref_last_index;
++  Addr far_last_index;  // Lab4: frontier of the far (MLC-destined) prefetches
++  Addr pref_first_index;  // Lab4: first line this entry actually prefetched
++  uns dist;               // Lab4: per-entry lookahead for adaptive distance
++  uns acc_issued;         // Lab4: prefetches issued in the current accuracy window
++  uns acc_useful;         // Lab4: demand hits on this entry's prefetched lines
++  uns acc_state;          // Lab4: 0 = normal, 1 = throttled (inaccurate), 2 = accurate
++  int frac_q8;            // Lab4: fractional stride in 1/256 lines (0 = not in fractional mode)
++  int frac_dsum;          // Lab4: sum of recent line steps (stride estimate)
++  uns frac_dcnt;          // Lab4: number of steps in frac_dsum
++  int64 frac_lo;          // Lab4: lowest position consistent with all observations, 1/256 lines
++  int64 frac_hi;          // Lab4: highest such position
++  uns frac_ahead;         // Lab4: future steps already prefetched
++  Addr frac_last_line;    // Lab4: last line issued (skip duplicates)
+   int stride;
+ 
+   Counter train_num;
+@@ -49,6 +62,8 @@ typedef struct Pref_StridePC_Struct {
+   HWP_Info* hwp_info;
+   StridePC_Table_Entry* stride_table;
+   HWP_Type type;
++  uns distance;  // Lab4: per-instance lookahead (in strides)
++  uns degree;    // Lab4: per-instance prefetches issued per access
+ } Pref_StridePC;
+ 
+ typedef struct {
+@@ -67,6 +82,8 @@ void pref_stridepc_dl0_hit(Addr lineAddr, Addr loadPC);
+ void pref_stridepc_ul1_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ void pref_stridepc_umlc_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ void pref_stridepc_umlc_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
++void pref_stridepc_dl0_pref_hit(Addr lineAddr, Addr loadPC);
++void pref_stridepc_umlc_pref_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
+ 
+ /*************************************************************/
+ /* Internal Function */
+diff --git a/src/prefetcher/pref_stridepc.param.def b/src/prefetcher/pref_stridepc.param.def
+index c50ac15..b8029e6 100644
+--- a/src/prefetcher/pref_stridepc.param.def
++++ b/src/prefetcher/pref_stridepc.param.def
+@@ -61,3 +61,38 @@ DEF_PARAM(pref_stridepc_useloadaddr       , PREF_STRIDEPC_USELOADADDR     , Flag
+ DEF_PARAM(pref_stridepc_trainnum          , PREF_STRIDEPC_TRAINNUM        , uns    , uns       , 2           ,      ) 
+ 
+ DEF_PARAM(pref_stridepc_startdis          , PREF_STRIDEPC_STARTDIS        , uns    , uns       , 4           ,      ) 
++// Lab4 extensions (defaults keep the original behavior)
++// Keep the prefetch frontier at most <distance> strides ahead of the current access.
++DEF_PARAM(pref_stridepc_cap_lookahead     , PREF_STRIDEPC_CAP_LOOKAHEAD   , Flag   , Flag      , FALSE       ,      ) 
++// Same-line accesses (line stride 0) neither retrain nor prefetch (original: they force a retrain).
++DEF_PARAM(pref_stridepc_ignore_same_line  , PREF_STRIDEPC_IGNORE_SAME_LINE, Flag   , Flag      , FALSE       ,      ) 
++// Bug fix: (uns)startdis * (int)stride is computed unsigned, so for negative strides the first
++// prefetch frontier lands ~4 billion lines away and the entry retrains forever (never prefetches).
++DEF_PARAM(pref_stridepc_fix_neg_stride    , PREF_STRIDEPC_FIX_NEG_STRIDE  , Flag   , Flag      , FALSE       ,      ) 
++// Also train on the first demand hit to a prefetched line (original: those accesses are not seen).
++DEF_PARAM(pref_stridepc_train_on_pref_hit , PREF_STRIDEPC_TRAIN_ON_PREF_HIT, Flag  , Flag      , FALSE       ,      ) 
++// Distance/degree for the instance trained at the MLC (0 = use pref_stridepc_distance/degree).
++DEF_PARAM(pref_stridepc_mlc_distance      , PREF_STRIDEPC_MLC_DISTANCE    , uns    , uns       , 0           ,      ) 
++DEF_PARAM(pref_stridepc_mlc_degree        , PREF_STRIDEPC_MLC_DEGREE      , uns    , uns       , 0           ,      ) 
++// Dual destination: the DCACHE-trained instance also prefetches farther ahead into the MLC.
++DEF_PARAM(pref_stridepc_far_on            , PREF_STRIDEPC_FAR_ON          , Flag   , Flag      , FALSE       ,      ) 
++DEF_PARAM(pref_stridepc_far_distance      , PREF_STRIDEPC_FAR_DISTANCE    , uns    , uns       , 64          ,      ) 
++DEF_PARAM(pref_stridepc_far_degree        , PREF_STRIDEPC_FAR_DEGREE      , uns    , uns       , 4           ,      ) 
++// Adaptive distance: a demand miss on a line this entry already prefetched means the prefetch
++// was late, so the entry looks farther ahead (+step strides per late miss, up to max).
++// Requires pref_stridepc_cap_lookahead 1 (distance is a strict bound).
++DEF_PARAM(pref_stridepc_adaptive_dist     , PREF_STRIDEPC_ADAPTIVE_DIST   , Flag   , Flag      , FALSE       ,      ) 
++DEF_PARAM(pref_stridepc_max_distance      , PREF_STRIDEPC_MAX_DISTANCE    , uns    , uns       , 64          ,      ) 
++DEF_PARAM(pref_stridepc_dist_step         , PREF_STRIDEPC_DIST_STEP       , uns    , uns       , 4           ,      ) 
++// Per-entry accuracy throttle: every acc_window issued prefetches, an entry whose measured
++// accuracy is below acc_low_pct drops to degree 1 / distance acc_low_dist; at or above
++// acc_high_pct it uses acc_high_degree (0 = normal degree).
++DEF_PARAM(pref_stridepc_acc_throttle      , PREF_STRIDEPC_ACC_THROTTLE    , Flag   , Flag      , FALSE       ,      ) 
++DEF_PARAM(pref_stridepc_acc_window        , PREF_STRIDEPC_ACC_WINDOW      , uns    , uns       , 64          ,      ) 
++DEF_PARAM(pref_stridepc_acc_low_pct       , PREF_STRIDEPC_ACC_LOW_PCT     , uns    , uns       , 25          ,      ) 
++DEF_PARAM(pref_stridepc_acc_high_pct      , PREF_STRIDEPC_ACC_HIGH_PCT    , uns    , uns       , 50          ,      ) 
++DEF_PARAM(pref_stridepc_acc_low_dist      , PREF_STRIDEPC_ACC_LOW_DIST    , uns    , uns       , 4           ,      ) 
++DEF_PARAM(pref_stridepc_acc_high_degree   , PREF_STRIDEPC_ACC_HIGH_DEGREE , uns    , uns       , 0           ,      ) 
++// Fractional strides: when a trained entry sees line steps alternating between two neighbors
++// (e.g. -3/-4 for a -216B stride), track the stride in 1/256-line units instead of retraining.
++DEF_PARAM(pref_stridepc_frac              , PREF_STRIDEPC_FRAC            , Flag   , Flag      , FALSE       ,      ) 
+diff --git a/src/prefetcher/pref_table.def b/src/prefetcher/pref_table.def
+index d6573bb..342d0c7 100644
+--- a/src/prefetcher/pref_table.def
++++ b/src/prefetcher/pref_table.def
+@@ -62,8 +62,8 @@ HWP pref_table [] = {
+  
+     { "stridepc",  NULL,   		pref_stridepc_init,   	NULL,
+                   NULL,
+-	     	  pref_stridepc_dl0_miss, pref_stridepc_dl0_hit,	NULL,     
+-	          pref_stridepc_umlc_miss,   pref_stridepc_umlc_hit,   	   	NULL,   		
++	     	  pref_stridepc_dl0_miss, pref_stridepc_dl0_hit,	pref_stridepc_dl0_pref_hit,     
++	          pref_stridepc_umlc_miss,   pref_stridepc_umlc_hit,   	   	pref_stridepc_umlc_pref_hit,   		
+ 		  pref_stridepc_ul1_miss, pref_stridepc_ul1_hit, NULL    , NULL, NULL   }, 
+ 
+     { "phase",  NULL,   		pref_phase_init,   	NULL,
+@@ -80,10 +80,16 @@ HWP pref_table [] = {
+ 
+     { "markov",  NULL,   		pref_markov_init,  	NULL,
+                   NULL,
+-	 	  pref_markov_dl0_miss,	pref_markov_dl0_hit,   	NULL,
++	 	  pref_markov_dl0_miss,	pref_markov_dl0_hit,   	pref_markov_dl0_pref_hit,
+           pref_markov_umlc_miss,        		NULL,  	pref_markov_umlc_prefhit,   		
+ 	    pref_markov_ul1_miss, 		NULL,    pref_markov_ul1_prefhit  , NULL, NULL   }, 
+ 
++    { "sms",  NULL,   		pref_sms_init,  	NULL,
++                  NULL,
++	 	  pref_sms_dl0_miss,	pref_sms_dl0_hit,   	pref_sms_dl0_pref_hit,
++          NULL,        		NULL,  	NULL,
++	    NULL, 		NULL,    NULL  , NULL, NULL   },
++
+     { NULL,  NULL,   		NULL,    		NULL,
+                   NULL,
+ 		  NULL,        		NULL,      		NULL,      
+diff --git a/src/prefetcher/stream.param.def b/src/prefetcher/stream.param.def
+index 25a77a0..552778e 100644
+--- a/src/prefetcher/stream.param.def
++++ b/src/prefetcher/stream.param.def
+@@ -64,6 +64,13 @@ DEF_PARAM(stream_length                     , STREAM_LENGTH                  , u
+ DEF_PARAM(stream_full_n                     , STREAM_FULL_N                  , uns    , uns       ,1         ,      ) 
+ DEF_PARAM(stream_train_length               , STREAM_TRAIN_LENGTH            , uns    , uns       ,16        ,      ) 
+ DEF_PARAM(stream_train_num                  , STREAM_TRAIN_NUM               , uns    , uns       ,1        ,      ) 
++// Lab4: settings for the DCACHE-trained stream instance only (0 = use the global stream_* value).
++// The LLC instance (golden_cove baseline) keeps the global values.
++DEF_PARAM(pref_stream_dl0_buffer_n         , PREF_STREAM_DL0_BUFFER_N        , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_prefetch_n       , PREF_STREAM_DL0_PREFETCH_N      , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_start_dis        , PREF_STREAM_DL0_START_DIS       , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_length           , PREF_STREAM_DL0_LENGTH          , uns    , uns       , 0         ,      ) 
++DEF_PARAM(pref_stream_dl0_train_num        , PREF_STREAM_DL0_TRAIN_NUM       , uns    , uns       , 0         ,      ) 
+ DEF_PARAM(pref_acc_use_cache                , PREF_ACC_USE_CACHE             , Flag   , Flag       ,FALSE   ,      ) 
+ DEF_PARAM(stream_stall_on_queue_full        , STREAM_STALL_ON_QUEUE_FULL     , Flag   , Flag       ,FALSE   ,      ) 
+ 

@@ -1,0 +1,82 @@
+From abc87446fb750f9dfbb43ae600f8650e023fb338 Mon Sep 17 00:00:00 2001
+From: lab4 <lab4@example.com>
+Date: Tue, 17 Nov 2026 02:36:52 +0000
+Subject: [PATCH 02/16] Lab4: stridepc adaptive per-entry distance (off by
+ default)
+
+A demand miss on a line the entry already prefetched means the prefetch was
+late; the entry then looks pref_stridepc_dist_step strides farther ahead, up to
+pref_stridepc_max_distance. Enable with --pref_stridepc_adaptive_dist 1
+(together with --pref_stridepc_cap_lookahead 1).
+---
+ src/prefetcher/pref_stridepc.c         | 12 +++++++++++-
+ src/prefetcher/pref_stridepc.h         |  2 ++
+ src/prefetcher/pref_stridepc.param.def |  6 ++++++
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/prefetcher/pref_stridepc.c b/src/prefetcher/pref_stridepc.c
+index 2fc2914..719d6fe 100644
+--- a/src/prefetcher/pref_stridepc.c
++++ b/src/prefetcher/pref_stridepc.c
+@@ -227,6 +227,8 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+       else
+         entry->pref_last_index = entry->start_index + (PREF_STRIDEPC_STARTDIS * entry->stride);
+       entry->far_last_index = entry->pref_last_index;
++      entry->pref_first_index = entry->pref_last_index + entry->stride;  // first line the loop sends
++      entry->dist = stridepc_hwp->distance;
+       entry->pref_sent = 0;
+     }
+   } else {
+@@ -246,13 +248,21 @@ void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAdd
+         (((stride > 0) && (curr_idx >= entry->start_index) && (curr_idx <= entry->pref_last_index)) ||
+          ((stride < 0) && (curr_idx <= entry->start_index) && (curr_idx >= entry->pref_last_index)))) {
+       // all good. continue sending out prefetches
++
++      // Lab4 adaptive distance: a demand miss on a line at or past the first line this entry
++      // prefetched (and inside its range) means that prefetch arrived late, so look farther ahead.
++      if (PREF_STRIDEPC_ADAPTIVE_DIST && !is_hit &&
++          stridepc_strides_ahead(curr_idx, entry->pref_first_index, entry->stride) >= 0) {
++        entry->dist = MIN2(entry->dist + PREF_STRIDEPC_DIST_STEP, PREF_STRIDEPC_MAX_DISTANCE);
++      }
++      uns lookahead = PREF_STRIDEPC_ADAPTIVE_DIST ? entry->dist : stridepc_hwp->distance;
+       // Lab4: with the cap, "distance" bounds how far the frontier runs ahead of the
+       // current access. Without it (original), a load that touches the same line many
+       // times advances the frontier on every touch, so it can run arbitrarily far ahead.
+       for (ii = 0; (ii < (int)stridepc_hwp->degree &&
+                     (PREF_STRIDEPC_CAP_LOOKAHEAD
+                          ? stridepc_strides_ahead(entry->pref_last_index, curr_idx, entry->stride) <
+-                               (int64)stridepc_hwp->distance
++                               (int64)lookahead
+                          : entry->pref_sent < stridepc_hwp->distance));
+            ii++, entry->pref_sent++) {
+         pref_index = entry->pref_last_index + entry->stride;
+diff --git a/src/prefetcher/pref_stridepc.h b/src/prefetcher/pref_stridepc.h
+index 5762e92..f95c17f 100644
+--- a/src/prefetcher/pref_stridepc.h
++++ b/src/prefetcher/pref_stridepc.h
+@@ -39,6 +39,8 @@ typedef struct StridePC_Table_Entry_Struct {
+   Addr start_index;
+   Addr pref_last_index;
+   Addr far_last_index;  // Lab4: frontier of the far (MLC-destined) prefetches
++  Addr pref_first_index;  // Lab4: first line this entry actually prefetched
++  uns dist;               // Lab4: per-entry lookahead for adaptive distance
+   int stride;
+ 
+   Counter train_num;
+diff --git a/src/prefetcher/pref_stridepc.param.def b/src/prefetcher/pref_stridepc.param.def
+index 1d54ed9..3f2964f 100644
+--- a/src/prefetcher/pref_stridepc.param.def
++++ b/src/prefetcher/pref_stridepc.param.def
+@@ -78,3 +78,9 @@ DEF_PARAM(pref_stridepc_mlc_degree        , PREF_STRIDEPC_MLC_DEGREE      , uns
+ DEF_PARAM(pref_stridepc_far_on            , PREF_STRIDEPC_FAR_ON          , Flag   , Flag      , FALSE       ,      ) 
+ DEF_PARAM(pref_stridepc_far_distance      , PREF_STRIDEPC_FAR_DISTANCE    , uns    , uns       , 64          ,      ) 
+ DEF_PARAM(pref_stridepc_far_degree        , PREF_STRIDEPC_FAR_DEGREE      , uns    , uns       , 4           ,      ) 
++// Adaptive distance: a demand miss on a line this entry already prefetched means the prefetch
++// was late, so the entry looks farther ahead (+step strides per late miss, up to max).
++// Requires pref_stridepc_cap_lookahead 1 (distance is a strict bound).
++DEF_PARAM(pref_stridepc_adaptive_dist     , PREF_STRIDEPC_ADAPTIVE_DIST   , Flag   , Flag      , FALSE       ,      ) 
++DEF_PARAM(pref_stridepc_max_distance      , PREF_STRIDEPC_MAX_DISTANCE    , uns    , uns       , 64          ,      ) 
++DEF_PARAM(pref_stridepc_dist_step         , PREF_STRIDEPC_DIST_STEP       , uns    , uns       , 4           ,      ) 
+-- 
+2.43.0
+
