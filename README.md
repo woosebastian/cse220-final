@@ -36,7 +36,6 @@ See [`results/progression.md`](results/progression.md) for how each step contrib
 | `results/` | Final DCACHE and MLC tables (CSV) and the design progression |
 
 Every feature in the patches is **off by default**: with no extra settings, the patched Scarab behaves like stock Scarab.
-The same commits are also available as a branch: [`woosebastian/scarab`, branch `lab4_pref`](https://github.com/woosebastian/scarab/tree/lab4_pref).
 
 ## Reproducing
 
@@ -48,16 +47,8 @@ The same commits are also available as a branch: [`woosebastian/scarab`, branch 
 | `bg_l2048` | `scarab_a142553` | Final design (patches 0001–0016) |
 | `a128_nofilt_dc12800` | `scarab_bbfdd16` | Backup without the filter (patches 0001–0015; the filter is turned off by its settings) |
 
-**Option A: use the branch.** The hashes above exist there, so `lab4exp.json` works as is:
-
-```bash
-git clone -b lab4_pref https://github.com/woosebastian/scarab.git ~/scarab
-cp ~/scarab/lab4exp.json ~/scarab-infra/json/
-cd ~/scarab-infra && ./sci --sim lab4exp
-```
-
-**Option B: apply the patches.** Applying them creates commits with different hashes, so point
-`lab4exp.json` at your own commits afterwards:
+Apply the patches to Scarab. This creates commits with new hashes, so then point `lab4exp.json`
+at them:
 
 ```bash
 git clone https://github.com/litz-lab/scarab.git ~/scarab
